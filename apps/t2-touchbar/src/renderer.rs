@@ -2,8 +2,9 @@
 // Copyright (C) 2026 André Eikmeyer <andre.eikmeyer@kait2en.org>
 
 use std::fs;
+use std::ops::RangeInclusive;
 
-use ab_glyph::{Font, FontVec, OutlineCurve, VariableFont};
+use ab_glyph::{Font, FontVec, GlyphId, OutlineCurve, VariableFont};
 use anyhow::{Context, Result, anyhow};
 use input_linux::Key;
 use tiny_skia::{
@@ -273,6 +274,59 @@ const FONT_PATHS: [&str; 3] = [
     "/usr/share/fonts/abattis-cantarell-vf-fonts/Cantarell-VF.otf",
 ];
 const FONT_WEIGHT: f32 = 500.0;
+
+/// A font for characters the main font lacks. Only scripts that draw
+/// correctly glyph by glyph, left to right and without shaping, are listed.
+struct Fallback {
+    path: &'static str,
+    /// Face in a font collection.
+    index: u32,
+    ranges: &'static [RangeInclusive<char>],
+}
+
+const FALLBACKS: [Fallback; 4] = [
+    // Japanese is the first face of the collection. Its Han, kana and Hangul
+    // syllables cover Chinese and Korean titles as well.
+    Fallback {
+        path: "/usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.ttc",
+        index: 0,
+        ranges: &[
+            '\u{2e80}'..='\u{2fdf}',
+            '\u{3000}'..='\u{30ff}',
+            '\u{3100}'..='\u{318f}',
+            '\u{31f0}'..='\u{4dbf}',
+            '\u{4e00}'..='\u{9fff}',
+            '\u{ac00}'..='\u{d7af}',
+            '\u{f900}'..='\u{faff}',
+            '\u{fe30}'..='\u{fe4f}',
+            '\u{ff00}'..='\u{ffef}',
+            '\u{20000}'..='\u{3134f}',
+        ],
+    },
+    Fallback {
+        path: "/usr/share/fonts/google-noto-vf/NotoSansArmenian[wght].ttf",
+        index: 0,
+        ranges: &['\u{530}'..='\u{58f}', '\u{fb13}'..='\u{fb17}'],
+    },
+    Fallback {
+        path: "/usr/share/fonts/google-noto-vf/NotoSansGeorgian[wght].ttf",
+        index: 0,
+        ranges: &[
+            '\u{10a0}'..='\u{10ff}',
+            '\u{1c90}'..='\u{1cbf}',
+            '\u{2d00}'..='\u{2d2f}',
+        ],
+    },
+    Fallback {
+        path: "/usr/share/fonts/google-noto-vf/NotoSansEthiopic[wght].ttf",
+        index: 0,
+        ranges: &[
+            '\u{1200}'..='\u{139f}',
+            '\u{2d80}'..='\u{2ddf}',
+            '\u{ab00}'..='\u{ab2f}',
+        ],
+    },
+];
 /// Emphasis in the Touch ID prompt ("**Unlock** with Touch ID").
 const STRONG_WEIGHT: f32 = 700.0;
 const PROMPT_MARGIN: f32 = 18.0;
@@ -299,7 +353,7 @@ pub struct Canvas {
     pub height: u16,
     pub pixels: Vec<u32>,
     pixmap: Pixmap,
-    font: FontVec,
+    fonts: Fonts,
     /// The configured key color at full intensity.
     base: Rgb,
     /// `base` dimmed to the current key level.
@@ -338,7 +392,7 @@ impl Canvas {
             height,
             pixels: vec![0; width as usize * height as usize],
             pixmap,
-            font: load_font()?,
+            fonts: Fonts::new(load_font()?),
             base: Rgb::from_u32(key_color),
             color: Rgb::from_u32(key_color),
         };
@@ -815,32 +869,35 @@ impl Canvas {
         }
     }
 
-    fn text_width(&self, text: &str, size: f32) -> f32 {
-        let scale = size / self.font.units_per_em().unwrap_or(1000.0);
+    fn text_width(&mut self, text: &str, size: f32) -> f32 {
         let mut width = 0.0;
         let mut previous = None;
         for character in text.chars() {
-            let id = self.font.glyph_id(character);
-            if let Some(previous) = previous {
-                width += self.font.kern_unscaled(previous, id) * scale;
+            let (slot, id) = self.fonts.glyph(character);
+            let font = self.fonts.font(slot);
+            let scale = size / font.units_per_em().unwrap_or(1000.0);
+            if let Some((previous_slot, previous)) = previous
+                && previous_slot == slot
+            {
+                width += font.kern_unscaled(previous, id) * scale;
             }
-            width += self.font.h_advance_unscaled(id) * scale;
-            previous = Some(id);
+            width += font.h_advance_unscaled(id) * scale;
+            previous = Some((slot, id));
         }
         width
     }
 
     fn cap_height(&self, size: f32) -> f32 {
-        let scale = size / self.font.units_per_em().unwrap_or(1000.0);
-        self.font
-            .outline(self.font.glyph_id('H'))
+        let font = &self.fonts.primary;
+        let scale = size / font.units_per_em().unwrap_or(1000.0);
+        font.outline(font.glyph_id('H'))
             .map_or(size * 0.7, |outline| outline.bounds.height().abs() * scale)
     }
 
     fn text_width_at(&mut self, text: &str, size: f32, weight: f32) -> f32 {
-        self.font.set_variation(b"wght", weight);
+        self.fonts.set_weight(weight);
         let width = self.text_width(text, size);
-        self.font.set_variation(b"wght", FONT_WEIGHT);
+        self.fonts.set_weight(FONT_WEIGHT);
         width
     }
 
@@ -865,15 +922,18 @@ impl Canvas {
         size: f32,
         weight: f32,
     ) -> f32 {
-        self.font.set_variation(b"wght", weight);
-        let scale = size / self.font.units_per_em().unwrap_or(1000.0);
+        self.fonts.set_weight(weight);
         let mut previous = None;
         for character in text.chars() {
-            let id = self.font.glyph_id(character);
-            if let Some(previous) = previous {
-                x += self.font.kern_unscaled(previous, id) * scale;
+            let (slot, id) = self.fonts.glyph(character);
+            let font = self.fonts.font(slot);
+            let scale = size / font.units_per_em().unwrap_or(1000.0);
+            if let Some((previous_slot, previous)) = previous
+                && previous_slot == slot
+            {
+                x += font.kern_unscaled(previous, id) * scale;
             }
-            if let Some(outline) = self.font.outline(id) {
+            if let Some(outline) = font.outline(id) {
                 let point = |p: ab_glyph::Point| (x + p.x * scale, baseline - p.y * scale);
                 let mut last = None;
                 for curve in outline.curves {
@@ -905,11 +965,96 @@ impl Canvas {
                     });
                 }
             }
-            x += self.font.h_advance_unscaled(id) * scale;
-            previous = Some(id);
+            x += font.h_advance_unscaled(id) * scale;
+            previous = Some((slot, id));
         }
-        self.font.set_variation(b"wght", FONT_WEIGHT);
+        self.fonts.set_weight(FONT_WEIGHT);
         x
+    }
+}
+
+/// The main font plus the fallbacks, each loaded on the first character
+/// from its ranges.
+struct Fonts {
+    primary: FontVec,
+    /// One entry per `FALLBACKS` item: `None` until first needed, then the
+    /// font or `None` when it could not be loaded.
+    fallbacks: Vec<Option<Option<FontVec>>>,
+    weight: f32,
+}
+
+impl Fonts {
+    fn new(primary: FontVec) -> Self {
+        Self {
+            primary,
+            fallbacks: FALLBACKS.iter().map(|_| None).collect(),
+            weight: FONT_WEIGHT,
+        }
+    }
+
+    fn set_weight(&mut self, weight: f32) {
+        self.weight = weight;
+        self.primary.set_variation(b"wght", weight);
+        for font in self.fallbacks.iter_mut().flatten().flatten() {
+            font.set_variation(b"wght", weight);
+        }
+    }
+
+    /// The font slot (0 the main font, then the fallbacks) and glyph that
+    /// draw `character`. Without a fallback glyph the main font's missing
+    /// glyph box stays.
+    fn glyph(&mut self, character: char) -> (usize, GlyphId) {
+        let id = self.primary.glyph_id(character);
+        if id.0 != 0 {
+            return (0, id);
+        }
+        let Some(index) = FALLBACKS.iter().position(|fallback| {
+            fallback
+                .ranges
+                .iter()
+                .any(|range| range.contains(&character))
+        }) else {
+            return (0, id);
+        };
+        let weight = self.weight;
+        let slot =
+            self.fallbacks[index].get_or_insert_with(|| load_fallback(&FALLBACKS[index], weight));
+        match slot {
+            Some(font) => match font.glyph_id(character) {
+                GlyphId(0) => (0, id),
+                fallback_id => (index + 1, fallback_id),
+            },
+            None => (0, id),
+        }
+    }
+
+    fn font(&self, slot: usize) -> &FontVec {
+        match slot {
+            0 => &self.primary,
+            _ => self.fallbacks[slot - 1]
+                .as_ref()
+                .and_then(Option::as_ref)
+                .unwrap_or(&self.primary),
+        }
+    }
+}
+
+fn load_fallback(fallback: &Fallback, weight: f32) -> Option<FontVec> {
+    let loaded = fs::read(fallback.path)
+        .context("read")
+        .and_then(|data| FontVec::try_from_vec_and_index(data, fallback.index).context("parse"));
+    match loaded {
+        Ok(mut font) => {
+            font.set_variation(b"wght", weight);
+            Some(font)
+        }
+        Err(error) => {
+            eprintln!(
+                "kait2en-touchbar: fallback font {}: {error:#}",
+                fallback.path
+            );
+            None
+        }
     }
 }
 

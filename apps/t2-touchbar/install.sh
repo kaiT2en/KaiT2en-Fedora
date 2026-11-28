@@ -47,7 +47,7 @@ user_manager_is_running() {
 }
 
 install_dependencies() {
-	dnf install -y adwaita-sans-fonts cargo gcc libinput-devel make pkgconf-pkg-config rust systemd-devel
+	dnf install -y adwaita-sans-fonts google-noto-sans-cjk-vf-fonts google-noto-sans-armenian-vf-fonts google-noto-sans-georgian-vf-fonts google-noto-sans-ethiopic-vf-fonts cargo gcc libinput-devel make pkgconf-pkg-config rust systemd-devel
 	require_command cargo make
 }
 
