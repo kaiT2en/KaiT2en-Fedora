@@ -20,6 +20,7 @@
 - `<20261127173549.29335-4-dev@deq.rocks>` [PATCH wireless-next v3 3/5] wifi: brcmfmac: pcie: probe again after a resume through firmware
 - `<20261127173549.29335-5-dev@deq.rocks>` [PATCH wireless-next v3 4/5] wifi: brcmfmac: msgbuf: do not wait for tx status on the BCM4377
 - `<20261127173549.29335-6-dev@deq.rocks>` [PATCH wireless-next v3 5/5] wifi: brcmfmac: pcie: support inband device wake and deep sleep
+- `<20261128191906.37151-1-dev@deq.rocks>` Re: 2/5, the BCM4355 halts on the doorbell at init as well, v4 rings it at init only on the BCM4377
 
 ## Recipients
 
