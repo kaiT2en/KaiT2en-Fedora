@@ -1,5 +1,5 @@
 From: Andre Eikmeyer <dev@deq.rocks>
-Subject: [PATCH] wifi: brcmfmac: pcie: skip the host ready doorbell at init on the BCM4364
+Subject: [PATCH] wifi: brcmfmac: pcie: skip the host ready doorbell at init except on the BCM4377
 
 With host ready in the host capabilities, the BCM4364 firmware halts on
 the doorbell that brcmf_pcie_preinit() rings, before it answers the
@@ -9,11 +9,13 @@ of the MacBookPro15,1 on some:
   brcmf_pcie_handle_mb_data D2H_MB_DATA: FW HALT
   brcmf_attach: dongle is not responding: err=-5
 
+The BCM4355C1 of the MacBookAir8,2 halts before the first ioctl as well.
+
 The BCM4364 loads without host ready in the host capabilities, or with
 it but without the doorbell at init. The BCM4377 does not answer
 without host ready in the host capabilities, so the capability has to
-stay, and it runs with the doorbell at init. Skip the doorbell at init
-on the BCM4364 when host ready is a capability.
+stay, and it runs with the doorbell at init. Ring the doorbell at init
+only when host ready is not a capability, or on the BCM4377.
 
 Fixes: a83a99d063a0 ("wifi: brcmfmac: Negotiate PCIe mailbox transport with firmware")
 Tested-by: Yossef Osman <Yossef.Osman@proton.me>
@@ -37,11 +39,11 @@ index aee982c..9a3ccf2 100644
  	brcmf_pcie_intr_enable(buspub->devinfo);
 -	brcmf_pcie_hostready(buspub->devinfo);
 +	/*
-+	 * With host ready in the host capabilities, the BCM4364 firmware halts
-+	 * on this doorbell.
++	 * With host ready in the host capabilities, the BCM4355 and BCM4364
++	 * firmware halts on this doorbell. The BCM4377 runs with it.
 +	 */
 +	if (!buspub->devinfo->shared.hostrdy ||
-+	    buspub->devinfo->ci->chip != BRCM_CC_4364_CHIP_ID)
++	    buspub->devinfo->ci->chip == BRCM_CC_4377_CHIP_ID)
 +		brcmf_pcie_hostready(buspub->devinfo);
  
  	return 0;
