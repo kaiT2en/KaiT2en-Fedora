@@ -192,9 +192,10 @@ KaiT2en Vornehm (optional)
   chrome rims, frosted glass behind menus, dialogs and notifications, a
   slim dock whose icons lift on hover, app icons on dark tiles, graphite
   folders and a blurred wallpaper in the overview. It switches GNOME to dark
-  style and sets a BLACK wallpaper by Jean-Marc Denis. There is nothing to
-  configure. Remove it at any time with install-vornehm.sh --remove, which
-  brings back your previous wallpaper, style and icons.
+  style and sets a BLACK wallpaper by Jean-Marc Denis. The top bar shows the
+  total system power the SMC measures. There is nothing to configure. Remove
+  it at any time with install-vornehm.sh --remove, which brings back your
+  previous wallpaper, style and icons.
 
   Without it, GNOME keeps its own look.
 

@@ -1,0 +1,7 @@
+{
+  "uuid": "t2-power-indicator@kait2en",
+  "name": "T2 Power Indicator",
+  "description": "Shows the SMC system total power (PSTR) of T2 Macs in the top bar.",
+  "shell-version": ["50", "51"],
+  "url": "https://github.com/kaiT2en/KaiT2en-Fedora"
+}

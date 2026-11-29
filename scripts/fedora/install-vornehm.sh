@@ -23,6 +23,9 @@ GTK4_BACKUP="$GTK4_CSS.kait2en-vornehm-backup"
 IMPORT_LINE='@import url("kait2en-vornehm.css");'
 EXT_UUID="kait2en-vornehm@kait2en"
 EXT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$EXT_UUID"
+POWER_SRC="$REPO_ROOT/apps/t2-power-indicator"
+POWER_UUID="t2-power-indicator@kait2en"
+POWER_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$POWER_UUID"
 ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/kait2en-vornehm"
 ICON_PREVIOUS="$ICON_DIR/previous-icon-theme"
 ADWAITA_PLACES=/usr/share/icons/Adwaita/scalable/places
@@ -42,23 +45,24 @@ LOOK_KEYS=(
 
 # The shell only notices a new extension after the next login, so the
 # enabled list is edited directly when gnome-extensions does not know it yet.
+# $1 true or false, $2 the extension UUID.
 set_extension_enabled() {
-	local enabled
+	local enabled uuid=$2
 	enabled=$(gsettings get org.gnome.shell enabled-extensions)
 	if [[ $1 == true ]]; then
-		gnome-extensions enable "$EXT_UUID" 2>/dev/null && return 0
-		[[ $enabled == *"'$EXT_UUID'"* ]] && return 0
+		gnome-extensions enable "$uuid" 2>/dev/null && return 0
+		[[ $enabled == *"'$uuid'"* ]] && return 0
 		if [[ $enabled == "@as []" || $enabled == "[]" ]]; then
-			enabled="['$EXT_UUID']"
+			enabled="['$uuid']"
 		else
-			enabled="${enabled%]}, '$EXT_UUID']"
+			enabled="${enabled%]}, '$uuid']"
 		fi
 	else
-		gnome-extensions disable "$EXT_UUID" 2>/dev/null || true
+		gnome-extensions disable "$uuid" 2>/dev/null || true
 		enabled=$(gsettings get org.gnome.shell enabled-extensions)
-		enabled=${enabled//", '$EXT_UUID'"/}
-		enabled=${enabled//"'$EXT_UUID', "/}
-		enabled=${enabled//"'$EXT_UUID'"/}
+		enabled=${enabled//", '$uuid'"/}
+		enabled=${enabled//"'$uuid', "/}
+		enabled=${enabled//"'$uuid'"/}
 	fi
 	gsettings set org.gnome.shell enabled-extensions "$enabled"
 }
@@ -275,6 +279,20 @@ restore_look_settings() {
 	done <"$SETTINGS_PREVIOUS"
 }
 
+# The top bar shows the SMC system total power. The TypeScript build needs
+# npm, a failed build only skips the indicator.
+install_power_indicator() {
+	info "building T2 Power Indicator"
+	if ! make -C "$POWER_SRC" build >/dev/null; then
+		warn "T2 Power Indicator build failed, the indicator is skipped"
+		return 0
+	fi
+	rm -rf "$POWER_DIR"
+	install -d -m 0755 "$POWER_DIR"
+	install -m 0644 "$POWER_SRC/metadata.json" "$POWER_SRC/dist/extension.js" "$POWER_DIR/"
+	set_extension_enabled true "$POWER_UUID"
+}
+
 # libadwaita only reads the gtk.css in the user config directory. A foreign
 # gtk.css is moved aside and comes back on --remove.
 if [[ $remove == true ]]; then
@@ -288,8 +306,10 @@ if [[ $remove == true ]]; then
 	for_each_firefox_profile remove_firefox_profile "removing KaiT2en Vornehm from Firefox profile"
 	rm -rf "$BG_DIR"
 	rm -f "$BG_PROPS"
-	set_extension_enabled false
+	set_extension_enabled false "$EXT_UUID"
 	rm -rf "$EXT_DIR"
+	set_extension_enabled false "$POWER_UUID"
+	rm -rf "$POWER_DIR"
 	rm -f "$GTK4_DIR/kait2en-vornehm.css"
 	if [[ -f "$GTK4_BACKUP" ]]; then
 		mv -f "$GTK4_BACKUP" "$GTK4_CSS"
@@ -313,7 +333,8 @@ printf '%s\n' "$IMPORT_LINE" >"$GTK4_CSS"
 rm -rf "$EXT_DIR"
 install -d -m 0755 "$EXT_DIR"
 install -m 0644 "$THEME_SRC/gnome-shell/$EXT_UUID"/* "$EXT_DIR/"
-set_extension_enabled true
+set_extension_enabled true "$EXT_UUID"
+install_power_indicator
 [[ $(gsettings get org.gnome.shell disable-user-extensions) == false ]] ||
 	warn "user extensions are switched off in GNOME, the shell part stays inactive"
 

@@ -200,6 +200,7 @@ documentation:
             - {file: post-install/applications/kait2en-update.md}
             - {file: post-install/applications/t2-fan-control.md}
             - {file: post-install/applications/t2-smc-control.md}
+            - {file: post-install/applications/t2-power-indicator.md}
             - {file: post-install/applications/t2-zone-power.md}
             - {file: post-install/applications/t2-power-explorer.md}
             - {file: post-install/applications/t2-journal.md}

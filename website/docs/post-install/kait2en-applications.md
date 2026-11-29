@@ -9,6 +9,7 @@ them easy to find. The updater is called KaiT2en Update.
 - [KaiT2en Update](applications/kait2en-update.md)
 - [T2 Fan Control](applications/t2-fan-control.md)
 - [T2 SMC Control](applications/t2-smc-control.md)
+- [T2 Power Indicator](applications/t2-power-indicator.md)
 - [T2 Zone Power](applications/t2-zone-power.md)
 - [T2 Power Explorer](applications/t2-power-explorer.md)
 - [T2 Journal](applications/t2-journal.md)

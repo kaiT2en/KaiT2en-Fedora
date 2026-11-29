@@ -1,0 +1,14 @@
+{
+  "name": "t2-power-indicator",
+  "private": true,
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "scripts": {
+    "build": "tsc"
+  },
+  "devDependencies": {
+    "@girs/gjs": "5.6.0",
+    "@girs/gnome-shell": "51.0.1",
+    "typescript": "6.0.3"
+  }
+}

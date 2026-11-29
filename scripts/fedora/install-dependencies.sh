@@ -45,6 +45,7 @@ packages=(
 	polkit \
 	cargo \
 	rust \
+	nodejs-npm \
 	gtk4-devel \
 	libadwaita-devel \
 	glib2-devel \
