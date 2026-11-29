@@ -353,7 +353,10 @@ fn temperature_role(key: &str) -> TemperatureRole {
         TemperatureRole::CpuDie
     } else if is_cpu_telemetry_key(key) {
         TemperatureRole::CpuTelemetry
-    } else if matches!(key, "TCGC" | "TCGc" | "TG0P" | "TG0D" | "TG1D" | "TG0H" | "TG1H" | "TGDD" | "TGDF" | "TGVP") {
+    } else if matches!(key, "TCGC" | "TCGc" | "TG0P" | "TG0D" | "TG1D" | "TG0H" | "TG1H" | "TGDD" | "TGDF" | "TGVP")
+        || matches!(key, "TJ0P" | "TJ0D" | "TJ1D" | "TJDD" | "TJDF" | "TJVP")
+        || matches!(key, "TG0F" | "TG1F" | "TJ0F")
+    {
         TemperatureRole::Gpu
     } else {
         TemperatureRole::System
@@ -408,7 +411,10 @@ fn sensor_label(key: &str) -> String {
         "TC1F" => String::from("CPU 2 Diode Filtered"),
         "TCBH" => String::from("CPU 2 Heatsink Alt"),
         "TCBD" => String::from("CPU 2 Package Alt"),
+        "TCAC" => String::from("CPU Relative to ProcHot 1"),
+        "TCBC" => String::from("CPU Relative to ProcHot 2"),
         "TCGC" => String::from("GPU Intel Graphics"),
+        "TCHP" => String::from("Charger Proximity"),
         "TCMX" => String::from("CPU Memory"),
         "TCSC" | "TCSc" | "TCSA" => String::from("PECI SA"),
         "TCXC" | "TCXc" => String::from("PECI CPU"),
@@ -418,6 +424,11 @@ fn sensor_label(key: &str) -> String {
         "TGDD" => String::from("GPU AMD Die digital"),
         "TGDF" => String::from("GPU Die analog"),
         "TGVP" => String::from("GPU VR"),
+        "TJ0P" => String::from("GPU 1 AMD Proximity"),
+        "TJ0D" | "TJ1D" => String::from("GPU 1 AMD Die"),
+        "TJDD" => String::from("GPU 1 AMD Die digital"),
+        "TJDF" => String::from("GPU 1 Die analog"),
+        "TJVP" => String::from("GPU 1 VR"),
         "TH0F" => String::from("SSD Heatsink"),
         "TH0X" => String::from("SSD Controller"),
         "TH0a" => String::from("SSD NAND"),
@@ -473,6 +484,26 @@ fn sensor_label(key: &str) -> String {
         "Ts1P" => String::from("Palmrest R"),
         "Ts1S" => String::from("Palmrest R skin"),
         "Ts2S" => String::from("Touchpad"),
+        "TBXT" => String::from("Battery (as TB0T)"),
+        "TCMc" => String::from("CPU eDRAM Hot Indicator (PECI)"),
+        "TG0F" => String::from("GPU AMD Die filtered and adjusted"),
+        "TG1F" => String::from("GPU AMD Die digital filtered"),
+        "TJ0F" => String::from("GPU 1 AMD Die filtered and adjusted"),
+        "TH0A" => String::from("Drive 0 Cooked A"),
+        "TH0B" => String::from("Drive 0 Cooked B"),
+        "TH0C" => String::from("Drive 0 Cooked C"),
+        "TH0x" => String::from("Drive 0 Raw Max"),
+        "TH1A" => String::from("Drive 1 Cooked A"),
+        "TH1C" => String::from("Drive 1 Cooked C"),
+        "TH1F" => String::from("Drive 1 Filtered Max"),
+        "TL0V" => String::from("LCD Front Hotspot virtual"),
+        "TL1V" => String::from("LCD Center Front"),
+        "TM0V" => String::from("DIMM virtual"),
+        "TS0V" => String::from("Skin 0 virtual"),
+        "Ta0P" => String::from("DCIn Air Flow"),
+        "Te0T" => String::from("Thunderbolt Diode"),
+        "Th0N" => String::from("NAND"),
+        "Tp2F" => String::from("Power Supply Secondary Heatsink filtered"),
         _ => format!("unknown ({key})"),
     }
 }
@@ -559,7 +590,12 @@ mod tests {
         assert_eq!(temperature_role("TCBC"), TemperatureRole::System);
         assert_eq!(temperature_role("TCXC"), TemperatureRole::CpuTelemetry);
         assert_eq!(temperature_role("TC0P"), TemperatureRole::System);
-        assert_eq!(sensor_label("TCBC"), "unknown (TCBC)");
+        assert_eq!(temperature_role("TJDD"), TemperatureRole::Gpu);
+        assert_eq!(sensor_label("TJDD"), "GPU 1 AMD Die digital");
+        assert_eq!(temperature_role("TG0F"), TemperatureRole::Gpu);
+        assert_eq!(temperature_role("TH0A"), TemperatureRole::System);
+        assert_eq!(sensor_label("TC9C"), "unknown (TC9C)");
+        assert_eq!(sensor_label("TCBC"), "CPU Relative to ProcHot 2");
     }
 
     #[test]

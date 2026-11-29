@@ -188,7 +188,10 @@ fn sensor_label(key: &str) -> String {
         "TC1F" => "CPU 2 Diode Filtered".into(),
         "TCBH" => "CPU 2 Heatsink Alt".into(),
         "TCBD" => "CPU 2 Package Alt".into(),
+        "TCAC" => "CPU Relative to ProcHot 1".into(),
+        "TCBC" => "CPU Relative to ProcHot 2".into(),
         "TCGC" => "GPU Intel Graphics".into(),
+        "TCHP" => "Charger Proximity".into(),
         "TCMX" => "CPU Memory".into(),
         "TCSC" | "TCSc" | "TCSA" => "PECI SA".into(),
         "TCXC" | "TCXc" => "PECI CPU".into(),
@@ -198,6 +201,11 @@ fn sensor_label(key: &str) -> String {
         "TGDD" => "GPU AMD Die digital".into(),
         "TGDF" => "GPU Die analog".into(),
         "TGVP" => "GPU VR".into(),
+        "TJ0P" => "GPU 1 AMD Proximity".into(),
+        "TJ0D" | "TJ1D" => "GPU 1 AMD Die".into(),
+        "TJDD" => "GPU 1 AMD Die digital".into(),
+        "TJDF" => "GPU 1 Die analog".into(),
+        "TJVP" => "GPU 1 VR".into(),
         "TF0S" => "Fan 0 synthetic".into(),
         "TH0F" => "SSD Heatsink".into(),
         "TH0X" => "SSD Controller".into(),
@@ -240,6 +248,26 @@ fn sensor_label(key: &str) -> String {
         "Ts1P" => "Palmrest R".into(),
         "Ts1S" => "Palmrest R skin".into(),
         "Ts2S" => "Touchpad".into(),
+        "TBXT" => "Battery (as TB0T)".into(),
+        "TCMc" => "CPU eDRAM Hot Indicator (PECI)".into(),
+        "TG0F" => "GPU AMD Die filtered and adjusted".into(),
+        "TG1F" => "GPU AMD Die digital filtered".into(),
+        "TJ0F" => "GPU 1 AMD Die filtered and adjusted".into(),
+        "TH0A" => "Drive 0 Cooked A".into(),
+        "TH0B" => "Drive 0 Cooked B".into(),
+        "TH0C" => "Drive 0 Cooked C".into(),
+        "TH0x" => "Drive 0 Raw Max".into(),
+        "TH1A" => "Drive 1 Cooked A".into(),
+        "TH1C" => "Drive 1 Cooked C".into(),
+        "TH1F" => "Drive 1 Filtered Max".into(),
+        "TL0V" => "LCD Front Hotspot virtual".into(),
+        "TL1V" => "LCD Center Front".into(),
+        "TM0V" => "DIMM virtual".into(),
+        "TS0V" => "Skin 0 virtual".into(),
+        "Ta0P" => "DCIn Air Flow".into(),
+        "Te0T" => "Thunderbolt Diode".into(),
+        "Th0N" => "NAND".into(),
+        "Tp2F" => "Power Supply Secondary Heatsink filtered".into(),
         _ => format!("unknown ({key})"),
     }
 }
@@ -578,6 +606,7 @@ fn power_label(key: &str) -> String {
         "PF3C" => "F3 load-side rail".into(),
         "PGTR" => "GPU Total".into(),
         "PG0R" => "GPU 0 rail".into(),
+        "PG2R" => "GPU 1 rail".into(),
         "PG0C" => "GPU".into(),
         "PG1C" => "External GPU 1.8 V".into(),
         "PG2C" => "External GPU 1.05 V".into(),
@@ -607,6 +636,7 @@ fn power_label(key: &str) -> String {
         "PSLC" => "SL rail (3.3 V)".into(),
         "PULC" => "Left USB-C load-side rail".into(),
         "PURC" => "Right USB-C load-side rail".into(),
+        "PO3R" => "Other 3.3 V high-side".into(),
         "PO5R" => "Other 5 V high-side".into(),
         "PP0R" => "PBus".into(),
         "PPBR" => "PBus battery discharge".into(),
@@ -638,6 +668,15 @@ fn power_label(key: &str) -> String {
         "PZAP" => "Power zone AP".into(),
         "PZBL" => "Power zone backlight".into(),
         "PZHD" => "Power zone storage".into(),
+        "P50R" => "5 V low-side".into(),
+        "PG1R" => "GFX B total".into(),
+        "PHDC" => "SSD".into(),
+        "PHSC" => "Thunderbolt".into(),
+        "PI0R" => "I/O board total".into(),
+        "PMTR" => "Memory total".into(),
+        "PTHC" => "HP power target".into(),
+        "PZ5E" => "Zone 5 target".into(),
+        "PZ5F" => "Zone 5 filtered".into(),
         _ => format!("unknown ({key})"),
     }
 }
@@ -1485,6 +1524,10 @@ mod tests {
         assert_eq!(power_label("PZ4G"), "Battery average");
         assert_eq!(power_label("PD0R"), "DC-In MLB S0 rail");
         assert_eq!(power_label("PG0R"), "GPU 0 rail");
+        assert_eq!(power_label("PG2R"), "GPU 1 rail");
+        assert_eq!(power_label("PO3R"), "Other 3.3 V high-side");
+        assert_eq!(power_label("PHSC"), "Thunderbolt");
+        assert_eq!(power_label("PZ5F"), "Zone 5 filtered");
         assert_eq!(power_label("PZ0G"), "Heatpipe average");
         assert_eq!(power_label("PDTR"), "DC-In total");
         assert_eq!(power_label("PSTR"), "System total (1 s delayed)");
@@ -1512,7 +1555,11 @@ mod tests {
         assert_eq!(sensor_label("TC0F"), "CPU 1 Diode Filtered");
         assert_eq!(sensor_label("TC1C"), "CPU Core 1");
         assert_eq!(sensor_label("TC8C"), "CPU Core 8");
-        assert_eq!(sensor_label("TCBC"), "unknown (TCBC)");
+        assert_eq!(sensor_label("TC9C"), "unknown (TC9C)");
+        assert_eq!(sensor_label("TCBC"), "CPU Relative to ProcHot 2");
+        assert_eq!(sensor_label("TCHP"), "Charger Proximity");
+        assert_eq!(sensor_label("TH0A"), "Drive 0 Cooked A");
+        assert_eq!(sensor_label("Te0T"), "Thunderbolt Diode");
         assert_eq!(sensor_label("Tm1P"), "Mainboard Bottom");
         assert_eq!(sensor_label("TH1a"), "Drive 1 Raw A");
         assert_eq!(sensor_label("TH1b"), "Drive 1 Raw B");
