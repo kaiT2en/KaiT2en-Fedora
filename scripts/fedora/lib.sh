@@ -26,6 +26,9 @@ if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != root ]]; then
 
 	CARGO_TARGET_DIR="$KAIT2EN_CACHE_DIR/cargo-target"
 	export CARGO_TARGET_DIR
+
+	CARGO_HOME="$KAIT2EN_CACHE_DIR/cargo-home"
+	export CARGO_HOME
 fi
 
 record_error() {
@@ -122,7 +125,10 @@ warn() {
 # sudo resets the environment, so the shared target directory is passed on.
 build_cargo_project() {
 	local path=$1 target_user=$2
-	sudo -H -u "$target_user" env CARGO_TARGET_DIR="$CARGO_TARGET_DIR" make -C "$path" build
+	sudo -H -u "$target_user" env \
+		CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+		CARGO_HOME="$CARGO_HOME" \
+		make -C "$path" build
 }
 
 fail() {

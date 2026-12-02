@@ -141,7 +141,13 @@ expect_fq 'systemctl disable kait2en-touchbar-attach.service' apps/t2-touchbar/i
 expect_fq 'auto-installer/runtime' packaging/installer/runtime/kait2en-install
 expect_fq '"$BIN" --detach' apps/t2-touchbar/uninstall.sh
 expect_fq 'build_cargo_project "$APP_DIR"' apps/t2-touchbar/install.sh
-expect_fq 'env CARGO_TARGET_DIR="$CARGO_TARGET_DIR" make -C "$path" build' scripts/fedora/lib.sh
+expect_fq "$(cat <<'EOF' 
+env \
+		CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+		CARGO_HOME="$CARGO_HOME" \
+		make -C "$path" build
+EOF
+)" scripts/fedora/lib.sh
 expect_fq 'device_group_is_live' apps/t2-touchbar/install.sh
 expect_fq 'kait2en-touchbar --attach' \
 	apps/t2-touchbar/integration/systemd/system/kait2en-touchbar-attach.service

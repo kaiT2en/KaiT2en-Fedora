@@ -488,4 +488,6 @@ The installer builds all KaiT2en Rust apps and services into one shared Cargo
 target directory at `~/.cache/kait2en/cargo-target` of the user who invoked
 `sudo`. The apps share their GTK dependencies there, and updates rebuild only
 what changed. Deleting the directory is safe. The next installer run rebuilds
-it.
+it. Similarly, the `CARGO_HOME` used for these builds lives in
+`~/.cache/kait2en/cargo-home` to be isolated from the user's normal Cargo
+installation, and it can also be safely deleted.
