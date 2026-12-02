@@ -22,6 +22,10 @@ LIST_EDITIONS=0
 WORK=
 DISK_TOUCHED=0
 EFI_MOUNT=
+INTERNAL_EFI_MOUNT=
+# Fedora puts about 21 MiB on the EFI partition, updates of shim and GRUB
+# write the new files next to the old ones.
+INTERNAL_EFI_REQUIRED_KIB=$((48 * 1024))
 
 EDITION_IDS=()
 EDITION_NAMES=()
@@ -58,6 +62,7 @@ cleanup() {
 	if [[ -n "$EFI_MOUNT" ]]; then
 		/sbin/umount "$EFI_MOUNT" >/dev/null 2>&1 || :
 	fi
+	unmount_internal_efi
 	if [[ $DISK_TOUCHED -eq 1 && -n "$FEDORA_DISK" ]]; then
 		diskutil unmountDisk "$FEDORA_DISK" >/dev/null 2>&1 || :
 	fi
@@ -102,6 +107,114 @@ check_startup_security() {
 	printf '  2. Open Utilities > Startup Security Utility.\n'
 	printf '  3. Set Secure Boot to No Security.\n'
 	printf '  4. Set Allowed Boot Media to Allow booting from external or removable media.\n'
+}
+
+# The EFI partition of the internal disk, found by its partition type.
+find_internal_efi() {
+	local partition content
+	while IFS= read -r partition; do
+		content=$(plist_value "/dev/$partition" Content || :)
+		case "$content" in
+			EFI | C12A7328-F81F-11D2-BA4B-00A0C93EC93B)
+				printf '/dev/%s\n' "$partition"
+				return 0
+				;;
+		esac
+	done < <(diskutil list internal physical | awk '$NF ~ /^disk[0-9]+s[0-9]+$/ {print $NF}')
+	return 1
+}
+
+unmount_internal_efi() {
+	[[ -n "$INTERNAL_EFI_MOUNT" ]] || return 0
+	/sbin/umount "$INTERNAL_EFI_MOUNT" >/dev/null 2>&1 || :
+	rmdir "$INTERNAL_EFI_MOUNT" 2>/dev/null || :
+	INTERNAL_EFI_MOUNT=
+}
+
+free_kib() {
+	df -k "$1" | awk 'END {print $4}'
+}
+
+# Fedora writes its boot loader to the EFI partition of the internal disk.
+# Failed macOS updates can leave firmware payloads in EFI/APPLE/FIRMWARE that
+# fill the partition, then Fedora installs without a boot loader and does
+# not start. The user decides whether those leftovers are deleted.
+check_internal_efi() {
+	local partition mount_point available_kib firmware_dir leftovers total_kib answer
+	if ! partition=$(find_internal_efi); then
+		printf 'Warning: no EFI partition found on the internal disk, its free space was not checked.\n'
+		return 0
+	fi
+	mount_point=$(plist_value "$partition" MountPoint || :)
+	if [[ -z "$mount_point" ]]; then
+		mount_point=$(mktemp -d /tmp/kait2en-internal-efi.XXXXXX)
+		if ! /sbin/mount_msdos "$partition" "$mount_point"; then
+			rmdir "$mount_point" 2>/dev/null || :
+			printf 'Warning: could not mount the internal EFI partition %s, its free space was not checked.\n' \
+				"$partition"
+			return 0
+		fi
+		INTERNAL_EFI_MOUNT=$mount_point
+	fi
+
+	available_kib=$(free_kib "$mount_point")
+	if [[ ! "$available_kib" =~ ^[0-9]+$ ]]; then
+		printf 'Warning: could not read the free space of the internal EFI partition %s.\n' "$partition"
+		unmount_internal_efi
+		return 0
+	fi
+	if ((available_kib >= INTERNAL_EFI_REQUIRED_KIB)); then
+		printf 'Internal EFI partition %s: %d MiB free.\n' "$partition" "$((available_kib / 1024))"
+		unmount_internal_efi
+		return 0
+	fi
+
+	printf '\nWarning: the internal EFI partition %s has only %d MiB free.\n' \
+		"$partition" "$((available_kib / 1024))"
+	printf 'Fedora needs at least %d MiB there for its boot loader. Without it Fedora\n' \
+		"$((INTERNAL_EFI_REQUIRED_KIB / 1024))"
+	printf 'installs but does not start.\n'
+	firmware_dir="$mount_point/EFI/APPLE/FIRMWARE"
+	leftovers=
+	if [[ -d "$firmware_dir" ]]; then
+		leftovers=$(cd "$firmware_dir" && find . -type f)
+	fi
+	if [[ -z "$leftovers" ]]; then
+		printf 'There are no leftovers of macOS updates in EFI/APPLE/FIRMWARE.\n'
+		(
+			cd "$mount_point"
+			entries=(EFI/*)
+			if ((${#entries[@]} > 0)); then
+				printf 'Space in use, in KiB:\n'
+				du -sk "${entries[@]}" | sed 's/^/  /'
+			fi
+		)
+		printf 'Make room on it before you install Fedora.\n\n'
+		unmount_internal_efi
+		return 0
+	fi
+
+	total_kib=$(du -sk "$firmware_dir" | awk '{print $1}')
+	printf 'Leftovers of failed macOS updates in EFI/APPLE/FIRMWARE, %d MiB:\n' "$((total_kib / 1024))"
+	printf '%s\n' "$leftovers" | sed 's|^\./|  |'
+	printf 'Delete these leftovers? [y/n] '
+	read -r answer || answer=
+	case "$answer" in
+		y | Y | yes | Yes | YES)
+			find "$firmware_dir" -type f -delete ||
+				printf 'Warning: not every leftover could be deleted.\n'
+			sync
+			available_kib=$(free_kib "$mount_point")
+			printf 'The internal EFI partition now has %d MiB free.\n' "$((available_kib / 1024))"
+			((available_kib >= INTERNAL_EFI_REQUIRED_KIB)) ||
+				printf 'Warning: that is still less than Fedora needs, make more room before you install it.\n'
+			;;
+		*)
+			printf 'The leftovers stay. Make room before you install Fedora.\n'
+			;;
+	esac
+	printf '\n'
+	unmount_internal_efi
 }
 
 pick_one() {
@@ -443,7 +556,7 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 for command in diskutil plutil shasum stat dd cpio gzip find sort cmp install \
-	ioreg awk df tr curl sudo dscl sed; do
+	ioreg awk df du tr curl sudo dscl sed mktemp; do
 	command -v "$command" >/dev/null 2>&1 || die "required macOS command is missing: $command"
 done
 [[ -x /sbin/mount_msdos && -x /sbin/umount ]] ||
@@ -452,6 +565,7 @@ done
 
 check_startup_security
 printf '\n'
+check_internal_efi
 
 if [[ -n "$ISO_PATH" ]]; then
 	[[ -f "$ISO_PATH" ]] || die "ISO file not found: $ISO_PATH"
