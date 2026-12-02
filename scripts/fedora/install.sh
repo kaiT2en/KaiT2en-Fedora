@@ -188,14 +188,16 @@ ask_vornehm() {
 
 KaiT2en Vornehm (optional)
 
-  KaiT2en Vornehm is a calm, dark look for GNOME. Darker surfaces with fine
-  chrome rims, frosted glass behind menus, dialogs and notifications, a
-  slim dock whose icons lift on hover, app icons on dark tiles, graphite
-  folders and a blurred wallpaper in the overview. It switches GNOME to dark
-  style and sets a BLACK wallpaper by Jean-Marc Denis. The top bar shows the
-  total system power the SMC measures. There is nothing to configure. Remove
-  it at any time with install-vornehm.sh --remove, which brings back your
-  previous wallpaper, style and icons.
+  KaiT2en Vornehm is a calm look for GNOME in a light and a dark style.
+  Fine chrome rims, frosted glass behind menus, dialogs and notifications,
+  a slim dock whose icons lift on hover, app icons on tiles, graphite
+  folders and a blurred wallpaper in the overview. GTK apps, Firefox and
+  the Ptyxis terminal get the same look. It starts in the dark style with
+  BLACK VIII by Jean-Marc Denis as wallpaper. Settings > Appearance >
+  Default switches the shell, the apps and the wallpaper (WHITE VIII) to
+  the light style. The top bar shows the total system power the SMC
+  measures. Remove it at any time with install-vornehm.sh --remove, which
+  brings back your previous wallpaper, style and icons.
 
   Without it, GNOME keeps its own look.
 

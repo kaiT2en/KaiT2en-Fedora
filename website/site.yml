@@ -214,6 +214,7 @@ documentation:
             - {file: post-install/applications/t2-airshare.md}
             - {file: post-install/applications/t2-truetone.md}
             - {file: post-install/applications/t2-kernel-builder.md}
+        - {file: post-install/kait2en-vornehm.md}
         - {file: post-install/audio-dsp.md}
         - {file: post-install/butterfly-keyboard.md}
         - {file: post-install/configuring-modifier-key-positions.md}
