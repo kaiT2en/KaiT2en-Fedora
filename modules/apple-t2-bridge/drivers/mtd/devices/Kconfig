@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# Fragment of drivers/mtd/devices/Kconfig
+
+config MTD_APPLE_T2_NOR
+	tristate "Apple T2 effaceable NOR storage"
+	depends on APPLE_T2_BRIDGE && MTD
+	help
+	  The T2 chip of Intel Macs provides the effaceable storage of macOS
+	  as a NOR flash. This driver registers it as an MTD device. It is
+	  read-only unless the allow_write module parameter is set.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called apple-t2-nor.

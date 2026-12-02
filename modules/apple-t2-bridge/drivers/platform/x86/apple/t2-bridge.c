@@ -56,7 +56,7 @@
 #define BCE_STATE_PAGE_SIZE	SZ_4K
 #define BCE_STATE_MAX_SIZE	SZ_1M
 
-static const char * const bce_aux_devices[] = { "vhci", "ave" };
+static const char * const bce_aux_devices[] = { "vhci", "ave", "nor" };
 static_assert(ARRAY_SIZE(bce_aux_devices) <= BCE_MAX_AUX);
 
 static struct pci_driver apple_bce_driver;

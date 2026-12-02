@@ -67,6 +67,7 @@ kernel updates. `modinfo -n <module>` prints the installed kernel object path.
 | `apple-t2-bridge` | `snd-apple-t2` | Apple T2 audio driver |
 | `apple-t2-bridge` | `t2-ave` | Apple T2 AVE HEVC encoder |
 | `apple-t2-bridge` | `t2-sidecar` | Sidecar video encoder over the T2 NCM link |
+| `apple-t2-bridge` | `apple-t2-nor` | Effaceable NOR storage of macOS as read-only MTD device |
 | `t2smc` | `t2smc` | Fan, temperature, charge-limit, RTC and SMC power limit access through hwmon |
 | `t2bdrm` | `t2bdrm` | Touch Bar DRM display device |
 | `t2touchbar` | `t2hid`, `t2touchbar_bl`, `t2touchbar_kbd` | Internal HID quirks, Touch Bar backlight and keyboard mode |

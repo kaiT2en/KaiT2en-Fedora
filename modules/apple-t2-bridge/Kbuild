@@ -7,12 +7,14 @@
 export CONFIG_APPLE_T2_BRIDGE := m
 export CONFIG_USB_APPLE_T2_VHCI := m
 export CONFIG_SND_APPLE_T2 := m
+export CONFIG_MTD_APPLE_T2_NOR := m
 
 subdir-ccflags-y += -I$(src)/include
 
 obj-y += drivers/platform/x86/apple/
 obj-y += drivers/usb/host/
 obj-y += sound/pci/apple-t2/
+obj-y += drivers/mtd/devices/
 
 # The installer stages the out-of-tree AVE and Sidecar drivers next to the
 # kernel tree so that all modules share one symbol namespace.
