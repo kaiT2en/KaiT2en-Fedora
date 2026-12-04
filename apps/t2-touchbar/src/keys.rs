@@ -13,6 +13,7 @@
 //! [[key]]
 //! label = "term"
 //! run = "kgx"         # started through systemd-run
+//! icon = "terminal.svg" # optional: icons/terminal.svg, label is fallback
 //! ```
 
 use std::{
@@ -41,6 +42,7 @@ struct Entry {
     label: String,
     send: Option<String>,
     run: Option<String>,
+    icon: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -55,6 +57,8 @@ pub struct CustomKey {
     /// Leaked once at startup, so layouts can keep plain `&'static str`
     /// labels like the built-in keys.
     pub label: &'static str,
+    /// File name in `icons_dir()`, drawn instead of the label when it loads.
+    pub icon: Option<String>,
     pub action: CustomAction,
 }
 
@@ -109,6 +113,8 @@ const TEMPLATE: &str = r#"# Personal keys for the free space of the third Touch 
 #                            enter, backspace, esc, left, right, up, down,
 #                            home, end, pageup, pagedown, insert, delete, print
 #   run = "<command>"        started through systemd-run --user
+# Optional: icon = "<file.svg>" loads that SVG from the sibling icons/ folder.
+# The label remains required and is used if the icon is missing or invalid.
 #
 # The combination types whatever your keyboard layout puts there, so pick the
 # one that produces the character on your layout. Examples for the German
@@ -194,10 +200,33 @@ fn entry_key(entry: Entry) -> Result<CustomKey> {
         (None, Some(run)) if !run.trim().is_empty() => CustomAction::Run(run),
         _ => bail!("set exactly one of send or run"),
     };
+    let icon = entry.icon.as_deref().map(icon_name).transpose()?;
     Ok(CustomKey {
         label: Box::leak(label.to_owned().into_boxed_str()),
+        icon,
         action,
     })
+}
+
+/// Directory of the personal key icons, next to the keys file.
+pub fn icons_dir() -> PathBuf {
+    path().with_file_name("icons")
+}
+
+/// "terminal" or "terminal.svg" → "terminal.svg". Only plain file names, so
+/// an entry can never point outside the icons directory.
+fn icon_name(text: &str) -> Result<String> {
+    let name = text.trim();
+    let stem = name.strip_suffix(".svg").unwrap_or(name);
+    let plain = !stem.is_empty()
+        && !stem.starts_with('.')
+        && stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !plain {
+        bail!("icon must be a file name in the icons directory, without a path");
+    }
+    Ok(format!("{stem}.svg"))
 }
 
 /// "ctrl+alt+t" → modifiers, then one key. Key names follow the US key
@@ -373,6 +402,32 @@ mod tests {
             CustomAction::Send(vec![Key::LeftAlt, Key::LeftShift, Key::Num7])
         );
         assert_eq!(keys[2].action, CustomAction::Run("kgx".to_owned()));
+    }
+
+    #[test]
+    fn icon_is_a_plain_file_name() {
+        let keys = parse(
+            r#"
+            [[key]]
+            label = "term"
+            run = "kgx"
+            icon = "terminal"
+
+            [[key]]
+            label = "files"
+            run = "nautilus"
+            icon = "folder.svg"
+
+            [[key]]
+            label = "bad"
+            run = "true"
+            icon = "../secret"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0].icon.as_deref(), Some("terminal.svg"));
+        assert_eq!(keys[1].icon.as_deref(), Some("folder.svg"));
     }
 
     #[test]
