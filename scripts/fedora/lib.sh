@@ -22,8 +22,13 @@ KAIT2EN_INSTALL_HARD_ERRORS="$KAIT2EN_INSTALL_ERRORS.hard"
 # All Rust projects build into one target directory in the invoking user's
 # cache. The shared GTK stack compiles once and updates build incrementally.
 if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != root ]]; then
-	CARGO_TARGET_DIR="$(getent passwd "$SUDO_USER" | cut -d: -f6)/.cache/kait2en/cargo-target"
+	KAIT2EN_CACHE_DIR="$(getent passwd "$SUDO_USER" | cut -d: -f6)/.cache/kait2en"
+
+	CARGO_TARGET_DIR="$KAIT2EN_CACHE_DIR/cargo-target"
 	export CARGO_TARGET_DIR
+
+	CARGO_HOME="$KAIT2EN_CACHE_DIR/cargo-home"
+	export CARGO_HOME
 fi
 
 record_error() {
@@ -120,7 +125,10 @@ warn() {
 # sudo resets the environment, so the shared target directory is passed on.
 build_cargo_project() {
 	local path=$1 target_user=$2
-	sudo -H -u "$target_user" env CARGO_TARGET_DIR="$CARGO_TARGET_DIR" make -C "$path" build
+	sudo -H -u "$target_user" env \
+		CARGO_TARGET_DIR="$CARGO_TARGET_DIR" \
+		CARGO_HOME="$CARGO_HOME" \
+		make -C "$path" build
 }
 
 fail() {
