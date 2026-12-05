@@ -22,6 +22,20 @@ Keeps the Touch Bar dark until it is touched or Fn is pressed.
 - Up to four personal keys can be configured in
   `~/.config/kait2en-touchbar/keys.toml`.
 
+## T2 DFR Creator
+
+Optional. Creates icons for the personal keys. Draws white SVG icons from
+built-in symbol sets (Material Symbols, Lucide) or from your own black and
+white images.
+
+- Saves icons to `~/.config/kait2en-touchbar/icons/`.
+- Opens `~/.config/kait2en-touchbar/keys.toml` for the key itself, using
+  `icon = "name"`.
+- Restarts the Touch Bar user service, so a new icon shows right away.
+
+It is installed with the KAIT2EN applications. Start it from the app menu or
+run `t2-dfr-creator`.
+
 Reboot once after the first install.
 
 Settings are in `/etc/kait2en/touchbar.toml`. To return to the native Touch
