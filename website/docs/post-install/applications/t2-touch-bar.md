@@ -28,3 +28,18 @@ Settings are in `/etc/kait2en/touchbar.toml`. To return to the native Touch
 Bar, run `sudo systemctl --global disable kait2en-touchbar.service` and
 reboot, or remove it with
 `sudo /usr/local/src/KaiT2en-Fedora/apps/t2-touchbar/uninstall.sh`.
+
+## T2 DFR Creator
+
+Optional. Creates white SVG icons for the personal keys.
+
+- **Image to SVG**: converts PNG, JPG and similar images.
+- **Text or glyph to SVG**: letters, symbols and Nerd Font glyphs.
+- Shows a live preview at Touch Bar size.
+- Saves the icon to `~/.config/kait2en-touchbar/icons/` and copies
+  `icon = "name.svg"` to the clipboard.
+- Opens `~/.config/kait2en-touchbar/keys.toml` and restarts the Touch Bar
+  service.
+
+Paste the copied line into a key in `keys.toml`. It is installed with the
+KAIT2EN applications. Start it from the app menu or run `t2-dfr-creator`.

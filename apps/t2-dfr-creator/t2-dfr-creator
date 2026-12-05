@@ -1,0 +1,7 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 mordu646 <dwaldecker@pm.me>
+import sys
+sys.path.insert(0, "/usr/local/share/t2-dfr-creator")
+from dfr_studio.launcher import main
+sys.exit(main())
