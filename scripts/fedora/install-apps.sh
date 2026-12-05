@@ -243,5 +243,6 @@ else
 fi
 wanted t2-power-tune && install_script_app t2-power-tune || true
 wanted t2-sidecar && install_script_app t2-sidecar || true
+wanted t2-dfr-creator && install_script_app t2-dfr-creator || true
 
 info "apps installed"
