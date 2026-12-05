@@ -22,23 +22,24 @@ Keeps the Touch Bar dark until it is touched or Fn is pressed.
 - Up to four personal keys can be configured in
   `~/.config/kait2en-touchbar/keys.toml`.
 
-## T2 DFR Creator
-
-Optional. Creates icons for the personal keys. Draws white SVG icons from
-built-in symbol sets (Material Symbols, Lucide) or from your own black and
-white images.
-
-- Saves icons to `~/.config/kait2en-touchbar/icons/`.
-- Opens `~/.config/kait2en-touchbar/keys.toml` for the key itself, using
-  `icon = "name"`.
-- Restarts the Touch Bar user service, so a new icon shows right away.
-
-It is installed with the KAIT2EN applications. Start it from the app menu or
-run `t2-dfr-creator`.
-
 Reboot once after the first install.
 
 Settings are in `/etc/kait2en/touchbar.toml`. To return to the native Touch
 Bar, run `sudo systemctl --global disable kait2en-touchbar.service` and
 reboot, or remove it with
 `sudo /usr/local/src/KaiT2en-Fedora/apps/t2-touchbar/uninstall.sh`.
+
+## T2 DFR Creator
+
+Optional. Creates white SVG icons for the personal keys.
+
+- **Image to SVG**: converts PNG, JPG and similar images.
+- **Text or glyph to SVG**: letters, symbols and Nerd Font glyphs.
+- Shows a live preview at Touch Bar size.
+- Saves the icon to `~/.config/kait2en-touchbar/icons/` and copies
+  `icon = "name.svg"` to the clipboard.
+- Opens `~/.config/kait2en-touchbar/keys.toml` and restarts the Touch Bar
+  service.
+
+Paste the copied line into a key in `keys.toml`. It is installed with the
+KAIT2EN applications. Start it from the app menu or run `t2-dfr-creator`.
