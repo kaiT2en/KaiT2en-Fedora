@@ -37,7 +37,15 @@ send = "altgr+iso"
 [[key]]
 label = "term"
 run = "kgx"         # started through systemd-run --user
+icon = "terminal.svg" # optional: icons/terminal.svg
 ```
+
+Place optional SVG icons in `$XDG_CONFIG_HOME/kait2en-touchbar/icons/` (or
+`~/.config/kait2en-touchbar/icons/`). Set `icon` to a plain SVG file name;
+the icon is tinted with the configured key color and drawn instead of the
+label. The label remains required and is shown if the file is missing or
+invalid. SVG files are limited to 256 KiB and are loaded when the daemon
+starts. Restart the service after adding or changing an icon.
 
 Modifiers are `ctrl`, `shift`, `alt` (or `option`), `altgr` and `super`. Key
 names follow the US key positions: letters, digits, `f1`–`f12`, punctuation

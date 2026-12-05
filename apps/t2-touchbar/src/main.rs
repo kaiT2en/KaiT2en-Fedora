@@ -288,12 +288,15 @@ impl Runtime {
     fn new(config: Config, state: PersistentState) -> Result<Self> {
         let mut display = Display::open()?;
         let (width, height) = display.dimensions();
-        let canvas = Canvas::new(width, height, config.key_color())?;
+        let mut canvas = Canvas::new(width, height, config.key_color())?;
         display.present(&canvas.pixels, width, height)?;
         let mut backlight = Backlight::open()?;
         backlight.set(0)?;
         let physical_escape = has_physical_escape();
         let custom_keys = keys::load();
+        let custom_icons: Vec<Option<String>> =
+            custom_keys.iter().map(|key| key.icon.clone()).collect();
+        canvas.set_custom_icons(&keys::icons_dir(), &custom_icons);
         let custom_labels: Vec<&'static str> = custom_keys.iter().map(|key| key.label).collect();
         let custom_codes: Vec<Key> = custom_keys
             .iter()

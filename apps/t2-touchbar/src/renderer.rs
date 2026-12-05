@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::ops::RangeInclusive;
+use std::path::Path as FsPath;
 
 use ab_glyph::{Font, FontVec, GlyphId, OutlineCurve, VariableFont};
 use anyhow::{Context, Result, anyhow};
@@ -358,6 +359,8 @@ pub struct Canvas {
     base: Rgb,
     /// `base` dimmed to the current key level.
     color: Rgb,
+    /// SVG alpha masks indexed by custom-key action index.
+    custom_icons: Vec<Option<Pixmap>>,
 }
 
 #[derive(Clone, Copy)]
@@ -395,9 +398,28 @@ impl Canvas {
             fonts: Fonts::new(load_font()?),
             base: Rgb::from_u32(key_color),
             color: Rgb::from_u32(key_color),
+            custom_icons: Vec::new(),
         };
         canvas.clear();
         Ok(canvas)
+    }
+
+    /// Loads optional personal-key SVGs once at startup. Bad icons are ignored.
+    pub fn set_custom_icons(&mut self, directory: &FsPath, icons: &[Option<String>]) {
+        self.custom_icons = icons
+            .iter()
+            .map(|icon| {
+                let name = icon.as_deref()?;
+                let path = directory.join(name);
+                match load_svg_mask(&path, self.height.saturating_sub(2 * KEY_INSET as u16)) {
+                    Ok(mask) => Some(mask),
+                    Err(error) => {
+                        eprintln!("kait2en-touchbar: icon {}: {error:#}", path.display());
+                        None
+                    }
+                }
+            })
+            .collect();
     }
 
     /// Dims everything drawn in the key color, in percent of full intensity.
@@ -687,9 +709,50 @@ impl Canvas {
             KEY_OUTLINE,
         );
         let cx = (left + right) / 2.0;
+        if let Action::Custom(index) = button.action
+            && let Some(Some(mask)) = self.custom_icons.get(index).cloned()
+        {
+            self.custom_icon(cx, cy, &mask);
+            return;
+        }
         match button.glyph {
             Glyph::Text(text) => self.center_text(cx, cy, text, KEY_FONT_SIZE, self.color),
             Glyph::Icon(icon) => self.icon(cx, cy, icon, background),
+        }
+    }
+
+    /// Draws the SVG alpha mask in the active key color over the current frame.
+    fn custom_icon(&mut self, cx: f32, cy: f32, mask: &Pixmap) {
+        let side = mask.width() as usize;
+        let x0 = (cx.round() as i32 - mask.width() as i32 / 2).max(0) as usize;
+        let y0 = (cy.round() as i32 - mask.height() as i32 / 2).max(0) as usize;
+        let color = self.color;
+        for (y, row) in mask.pixels().chunks(side).enumerate() {
+            let dest_y = y0 + y;
+            if dest_y >= self.height as usize {
+                break;
+            }
+            for (x, pixel) in row.iter().enumerate() {
+                let dest_x = x0 + x;
+                if dest_x >= self.width as usize {
+                    break;
+                }
+                let alpha = u32::from(pixel.alpha());
+                if alpha == 0 {
+                    continue;
+                }
+                let index = dest_y * self.width as usize + dest_x;
+                let dst = self.pixmap.pixels()[index];
+                let inverse = 255 - alpha;
+                let blend = |src: u8, old: u8| {
+                    ((u32::from(src) * alpha + u32::from(old) * inverse + 127) / 255) as u8
+                };
+                let r = blend(color.0, dst.red());
+                let g = blend(color.1, dst.green());
+                let b = blend(color.2, dst.blue());
+                self.pixmap.pixels_mut()[index] =
+                    tiny_skia::ColorU8::from_rgba(r, g, b, 255).premultiply();
+            }
         }
     }
 
@@ -1247,6 +1310,38 @@ fn rays(
     }
 }
 
+/// Rasterizes an SVG into a centered square alpha mask, preserving aspect ratio.
+fn load_svg_mask(path: &FsPath, side: u16) -> Result<Pixmap> {
+    use anyhow::Context;
+
+    const MAX_SVG_BYTES: u64 = 256 * 1024;
+    let metadata = fs::metadata(path).with_context(|| "could not read SVG metadata")?;
+    if metadata.len() > MAX_SVG_BYTES {
+        return Err(anyhow!("SVG exceeds 256 KiB"));
+    }
+    let data = fs::read(path).with_context(|| "could not read SVG")?;
+    if data.len() as u64 > MAX_SVG_BYTES {
+        return Err(anyhow!("SVG exceeds 256 KiB"));
+    }
+    let options = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_data(&data, &options).context("invalid SVG")?;
+    let size = u32::from(side.max(1));
+    let mut mask = Pixmap::new(size, size).ok_or_else(|| anyhow!("invalid icon size"))?;
+    let source = tree.size();
+    let scale = (size as f32 / source.width()).min(size as f32 / source.height());
+    let x = (size as f32 - source.width() * scale) / 2.0;
+    let y = (size as f32 - source.height() * scale) / 2.0;
+    resvg::render(
+        &tree,
+        Transform::from_scale(scale, scale).post_translate(x, y),
+        &mut mask.as_mut(),
+    );
+    if mask.pixels().iter().all(|pixel| pixel.alpha() == 0) {
+        return Err(anyhow!("SVG rendered no visible pixels"));
+    }
+    Ok(mask)
+}
+
 fn rounded_rect(left: f32, top: f32, right: f32, bottom: f32, radius: f32) -> Path {
     let radius = radius.min((right - left) / 2.0).min((bottom - top) / 2.0);
     let mut path = PathBuilder::new();
@@ -1269,6 +1364,32 @@ fn rounded_rect(left: f32, top: f32, right: f32, bottom: f32, radius: f32) -> Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn valid_svg_has_pixels_and_invalid_svg_falls_back() {
+        let directory = std::env::temp_dir().join(format!("touchbar-svg-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let valid = directory.join("valid.svg");
+        let invalid = directory.join("invalid.svg");
+        fs::write(
+            &valid,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><circle cx="5" cy="5" r="4" fill="red"/></svg>"#,
+        )
+        .unwrap();
+        fs::write(&invalid, "not svg").unwrap();
+        let mask = load_svg_mask(&valid, 24).unwrap();
+        assert!(mask.pixels().iter().any(|pixel| pixel.alpha() > 0));
+        assert!(load_svg_mask(&invalid, 24).is_err());
+
+        let mut fallback = Canvas::new(2170, 60, 0x00dce6ff).unwrap();
+        let layout = Layout::with_custom(Mode::Special, 2170, false, &["term"]);
+        fallback.set_custom_icons(&directory, &[Some("invalid.svg".to_string())]);
+        fallback.keys(&layout, None);
+        let mut label = Canvas::new(2170, 60, 0x00dce6ff).unwrap();
+        label.keys(&layout, None);
+        assert_eq!(fallback.pixels, label.pixels);
+        let _ = fs::remove_dir_all(directory);
+    }
 
     #[test]
     fn layouts_have_no_overlapping_buttons() {
