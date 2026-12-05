@@ -15,5 +15,6 @@ input-linux-sys = "0.9"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
+resvg = { version = "0.50.0", default-features = false }
 toml = "0.8"
 zbus = "5"

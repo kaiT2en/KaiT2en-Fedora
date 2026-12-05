@@ -25,6 +25,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## SVG rendering
+
+SVG rendering uses `resvg` and `usvg`, both licensed under Apache-2.0 OR MIT.
+When distributing the application, include the applicable license texts from the
+crate sources and retain any required notices. This notice file does not
+reproduce those license texts.
+
 ## Trademarks
 
 Touch ID is a trademark of Apple Inc. This project is not affiliated with Apple.
