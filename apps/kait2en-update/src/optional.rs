@@ -27,6 +27,15 @@ pub const TOUCH_BAR: Part = Part {
     privileged: true,
 };
 
+pub const DFR_CREATOR: Part = Part {
+    name: "app:t2-dfr-creator",
+    title: "T2 DFR Creator",
+    description: "Creates white SVG icons for the Touch Bar keys from images, text or glyphs, \
+                  with a live preview. Needs the T2 Touch Bar.",
+    marker: "/usr/local/bin/t2-dfr-creator",
+    privileged: true,
+};
+
 pub const GDM_BRANDING: Part = Part {
     name: "install-gdm-branding.sh",
     title: "KaiT2en login screen",
@@ -57,6 +66,7 @@ pub fn available() -> Vec<&'static Part> {
     let mut parts = Vec::new();
     if has_touch_bar() {
         parts.push(&TOUCH_BAR);
+        parts.push(&DFR_CREATOR);
     }
     if Path::new("/etc/dconf/db/gdm.d").is_dir() {
         parts.push(&GDM_BRANDING);

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 mordu646 <dwaldecker@pm.me>
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=T2 DFR Creator
+Comment=Create Touch Bar icons from images, text and glyphs
+Exec=/usr/local/bin/t2-dfr-creator
+TryExec=/usr/local/bin/t2-dfr-creator
+Icon=org.t2dfrcreator.gtk
+Terminal=false
+Categories=Graphics;Utility;
+StartupNotify=false

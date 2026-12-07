@@ -43,6 +43,7 @@ app:kait2en-update            apps/kait2en-update/
 app:t2-kernel-builder         apps/t2-kernel-builder/
 app:t2-power-tune             apps/t2-power-tune/
 app:t2-sidecar                apps/t2-sidecar/
+app:t2-dfr-creator            apps/t2-dfr-creator/
 install-t2-services-common.sh t2-services/shared/ packaging/lifecycle/
 install-t2-remote.sh          t2-services/t2-ave/Cargo.toml t2-services/t2-ave/Cargo.lock t2-services/t2-ave/Makefile t2-services/t2-ave/cli/ t2-services/t2-ave/daemon/ t2-services/t2-ave/integration/ t2-services/t2-ave/packaging/ t2-services/t2-ave/protocols/ packaging/lifecycle/
 install-touchid.sh            t2-services/t2-touchid/ packaging/lifecycle/
