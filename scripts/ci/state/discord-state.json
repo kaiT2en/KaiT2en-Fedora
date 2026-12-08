@@ -119,11 +119,11 @@
     },
     "bluetooth-bcm4377-cold-resume": {
       "message_id": "1568654941910736956",
-      "hash": "2ce8c79efe77eba1073c8ca0dcab99c6830bc6a7b5ea82fded017e49ad3c057f"
+      "hash": "3b63c88fc2cacb89c16d5c70f436b248ede37f946e079c29ebf9494938bba20b"
     },
     "bluetooth-bcm4377-register-index": {
       "message_id": "1568983322196185169",
-      "hash": "bf25de7a08efd8d789712544b59cdc5f2b00440081ce2fc9582f53ec14b77d1b"
+      "hash": "c5e61e1cd05fe0d9c67d7ff5be05725b1df9768ffa8f798a74b05f5d4cfc5702"
     },
     "brcmfmac-flowring-delete": {
       "message_id": "1568654946235191326",
@@ -135,7 +135,7 @@
     },
     "bluetooth-bcm4377-aspm": {
       "message_id": "1570056621458067526",
-      "hash": "0311a8a99797002ec60643ea8617536cedcea0f769cbb80a96ba7752a5d83415"
+      "hash": "4e08cd8ddda6b77b574ce66c44cbe5647c66eb627ee58d4936b67b614f01c233"
     },
     "card-reader-fix": {
       "message_id": "1572031541599670292",
