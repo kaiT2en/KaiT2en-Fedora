@@ -18,6 +18,8 @@
 - `<20261127124104.233236-5-dev@deq.rocks>` [PATCH wireless-next v3 4/6] wifi: brcmfmac: add the AWDL data path
 - `<20261127124104.233236-6-dev@deq.rocks>` [PATCH wireless-next v3 5/6] wifi: brcmfmac: add vendor commands for AWDL
 - `<20261127124104.233236-7-dev@deq.rocks>` [PATCH wireless-next v3 6/6] wifi: brcmfmac: pass AWDL frames and role changes to user space
+- `<20261129153819.1017394-1-arend.vanspriel@broadcom.com>` Arend on 3/6, no new create while an abandoned interface event can still arrive
+- `<20261129153819.1017394-2-arend.vanspriel@broadcom.com>` Arend on 5/6, Acked-by for v4, possible duplicate AWDL_STOPPED after an unsolicited removal
 
 ## Recipients
 
