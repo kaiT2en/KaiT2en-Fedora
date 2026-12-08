@@ -702,13 +702,13 @@ items:
     title: "Cold resume after S3"
     state: available
     upstream: submitted
-    version: v4
+    version: v3
     project: Linux kernel
     subsystem: Bluetooth / hci_bcm4377
     authors:
       - deqrocks
-    link: "https://lore.kernel.org/all/20261208114537.148960-1-dev@deq.rocks/"
-    updated: "2026-12-08"
+    link: "https://lore.kernel.org/all/20261127132501.262651-1-dev@deq.rocks/"
+    updated: "2026-11-27"
     notes: >-
       The controller loses its firmware in S3. hci_bcm4377 now probes it
       again after such a resume and skips the ring teardown messages
@@ -718,13 +718,13 @@ items:
     title: "Probe with another controller present"
     state: available
     upstream: submitted
-    version: v4
+    version: v3
     project: Linux kernel
     subsystem: Bluetooth / hci_bcm4377
     authors:
       - deqrocks
-    link: "https://lore.kernel.org/all/20261208114537.148960-2-dev@deq.rocks/"
-    updated: "2026-12-08"
+    link: "https://lore.kernel.org/all/20261127132501.262651-2-dev@deq.rocks/"
+    updated: "2026-11-27"
     notes: >-
       With another controller on hci0, a USB dongle for example, probe
       returned the new index and the PCI core took it as success without
@@ -771,19 +771,18 @@ items:
     title: "Link power management"
     state: available
     upstream: submitted
-    version: v4
+    version: v3
     project: Linux kernel
     subsystem: Bluetooth / hci_bcm4377
     authors:
       - deqrocks
-    link: "https://lore.kernel.org/all/20261208114537.148960-4-dev@deq.rocks/"
-    updated: "2026-12-08"
+    link: "https://lore.kernel.org/all/20261127132501.262651-4-dev@deq.rocks/"
+    updated: "2026-11-27"
     notes: >-
       hci_bcm4377 kept ASPM off on the whole link to the Wi-Fi and
       Bluetooth chip because of a hardware erratum, which held the
       MacBookAir9,1 package at PC3. ASPM is now off only while the
-      firmware boots, and a failed probe restores it as well. Acked by
-      Sven Peter, tested by Raymond Berger.
+      firmware boots. Acked by Sven Peter.
 
   - id: card-reader-fix
     title: "Card reader power management"

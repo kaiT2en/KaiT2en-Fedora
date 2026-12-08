@@ -1,14 +1,25 @@
 From: Andre Eikmeyer <dev@deq.rocks>
 Subject: [PATCH] Bluetooth: hci_bcm4377: probe again after a resume through firmware
 
-The BCM4377 is powered off during ACPI S3 and loses its firmware. On
-resume the driver only unquiesces it, so every command times out.
+On the MacBookAir9,1 (BCM4377) the controller is powered off during ACPI
+S3. After resume the boot stage, RTI status and context address in BAR2
+read back random values, the driver writes UNQUIESCE and every HCI
+command times out:
 
-When the platform firmware handled the resume, probe the controller
-again from a work item and skip the ring teardown messages to the lost
-firmware. Suspend to idle keeps the quiesce path.
+  Bluetooth: hci0: command 0x0c01 tx timeout
 
-Tested-by: Raymond Berger <ray.berger@archive.org>
+Unloading the driver also waits for a reply to each ring destroy message,
+one second per ring.
+
+When the platform firmware handled the resume, probe the controller again
+from a work item, which loads its firmware and sets up the rings, and skip
+the ring destroy messages to the lost firmware. Probing stays blocked
+until the system resume completes, so device_reprobe() returns
+-EPROBE_DEFER and the driver core retries the probe right after.
+
+Suspend to idle leaves pm_resume_via_firmware() false and keeps the
+existing quiesce and unquiesce path.
+
 Signed-off-by: Andre Eikmeyer <dev@deq.rocks>
 ---
 --- a/drivers/bluetooth/hci_bcm4377.c
