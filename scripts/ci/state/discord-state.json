@@ -27,7 +27,7 @@
     },
     "x86-mtrr-resume": {
       "message_id": "1570056596514545739",
-      "hash": "5ee1d9666c287f5d1da619499774410e90ef01df5079ae76fbaace0fe01a18a0"
+      "hash": "2e63a71a305aa6a363c7ce25e8b2222ccacce1a30e9fef2134bd81d443336a85"
     },
     "touchbar-runtime-pm-deadlock": {
       "message_id": "1536401561570246706",
@@ -75,7 +75,7 @@
     },
     "brcmfmac-bcm4364-txbf": {
       "message_id": "1567559777305764021",
-      "hash": "488a9c6119c31d5b3260d9153d0df58e01cc7b1cccb96c0902f57f9b77d64411"
+      "hash": "33cb9ee4b79c20a4488247df30ab18db5fbe16df2715fba84ddb3ba7c0a5309a"
     },
     "btbcm-acl-priority": {
       "message_id": "1567559781986603140",
@@ -87,7 +87,7 @@
     },
     "brcmfmac-bcm4364-ap-fwauth": {
       "message_id": "1567559795186204756",
-      "hash": "bbd8f47af85a3fe7d6da9144db7fd3374e7e061b210bd1fcdaf04c898f9a7ce8"
+      "hash": "65408334796f3be7657db61a4642288a8533cfb3b1fcac9d2041ea1260506efb"
     },
     "brcmfmac-awdl": {
       "message_id": "1567559799921713182",
