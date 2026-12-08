@@ -177,18 +177,19 @@ items:
     title: "Fast CPU bring-up after suspend"
     state: available
     upstream: submitted
-    version: v1
+    version: v2
     project: Linux kernel
     subsystem: x86 / cache
     authors:
       - deqrocks
-    link: "https://lore.kernel.org/all/20261111123747.49446-1-dev@deq.rocks/"
-    updated: "2026-11-11"
+    link: "https://lore.kernel.org/all/20261208104208.125856-1-dev@deq.rocks/"
+    updated: "2026-12-08"
     notes: >-
       The firmware leaves the secondary CPUs with invalid MTRRs after
       resume and x86 restored them only once all CPUs were online, so the
-      CPUs ran uncached and a resume could take up to a minute. Each CPU
-      now gets its MTRRs back as it comes online. Based on Chen Yu's fix.
+      CPUs ran uncached and a resume took about 3 minutes on the
+      MacBookPro16,1. Each CPU now gets its MTRRs back as it comes
+      online, as on CPU hotplug. Based on Chen Yu's fix.
 
   - id: touchbar-runtime-pm-deadlock
     title: "Runtime PM in suspend and resume"
@@ -493,14 +494,14 @@ items:
   - id: brcmfmac-bcm4364-txbf
     title: "BCM4364 TX beamforming off"
     state: available
-    upstream: submitted
+    upstream: merged
     version: v2
     project: Linux kernel
     subsystem: Wi-Fi / brcmfmac
     authors:
       - deqrocks
     link: "https://lore.kernel.org/all/20261118141020.92306-1-dev@deq.rocks/"
-    updated: "2026-11-18"
+    updated: "2026-12-02"
     notes: >-
       With TX beamforming the BCM4364 firmware sends one stream. Uplink
       rises from about 350 to 620 Mbit/s with beamforming off.
@@ -542,14 +543,14 @@ items:
   - id: brcmfmac-bcm4364-ap-fwauth
     title: "BCM4364 and BCM4377 hotspot authentication"
     state: available
-    upstream: submitted
+    upstream: merged
     version: v2
     project: Linux kernel
     subsystem: Wi-Fi / brcmfmac
     authors:
       - deqrocks
     link: "https://lore.kernel.org/all/20261118141024.92354-1-dev@deq.rocks/"
-    updated: "2026-11-18"
+    updated: "2026-12-02"
     notes: >-
       The firmware handshake for its access point stalls on the BCM4364
       and BCM4377, for WPA2 and WPA3, and clients drop after about 8 s.

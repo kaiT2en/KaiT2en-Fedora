@@ -1,6 +1,6 @@
 # [PATCH wireless-next v2] wifi: brcmfmac: turn off TX beamforming on Apple BCM4364
 
-- Status: submitted
+- Status: applied to wireless-next by Johannes Berg, 2026-12-02, commit `34f648115a1`
 - Version: v2
 - Date: 2026-11-18
 - Base: wireless-next `5dbf2415ca98`

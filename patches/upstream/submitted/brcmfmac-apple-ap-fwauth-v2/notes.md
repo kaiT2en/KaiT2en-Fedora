@@ -1,6 +1,6 @@
 # [PATCH wireless-next v2] wifi: brcmfmac: leave the AP 4-way handshake to the host on Apple chips
 
-- Status: submitted
+- Status: applied to wireless-next by Johannes Berg, 2026-12-02, commit `fb7048faf41`
 - Version: v2
 - Date: 2026-11-18
 - Base: wireless-next `5dbf2415ca98`
