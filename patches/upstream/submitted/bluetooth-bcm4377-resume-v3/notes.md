@@ -1,6 +1,6 @@
 # [PATCH v3 0/3] Bluetooth: hci_bcm4377: resume after ACPI S3 and ASPM
 
-- Status: submitted
+- Status: superseded by bluetooth-bcm4377-resume-v4
 - Version: v3
 - Date: 2026-11-27
 - Base: bluetooth-next `f57f78086ab5`

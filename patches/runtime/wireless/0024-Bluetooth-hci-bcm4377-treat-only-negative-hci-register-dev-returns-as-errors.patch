@@ -1,16 +1,18 @@
 From: Andre Eikmeyer <dev@deq.rocks>
-Subject: [PATCH] Bluetooth: hci_bcm4377: treat only negative hci_register_dev() returns as errors
+Subject: [PATCH] Bluetooth: hci_bcm4377: check hci_register_dev() for a negative return
 
 If another controller already holds hci0, a USB Bluetooth dongle for
 example, the BCM4377 is registered as hci1 and probe returns 1. The PCI
 core takes that as success, but the devm action that unregisters the
-controller is never added, so it stays registered after unbind while
+controller is not added, so it stays registered after unbind while
 its driver data is freed.
 
 hci_register_dev() returns the index of the new controller on success.
 Check for a negative return, as the other drivers do.
 
 Fixes: 8a06127602de ("Bluetooth: hci_bcm4377: Add new driver for BCM4377 PCIe boards")
+Reviewed-by: Sven Peter <sven@kernel.org>
+Tested-by: Raymond Berger <ray.berger@archive.org>
 Signed-off-by: Andre Eikmeyer <dev@deq.rocks>
 ---
 --- a/drivers/bluetooth/hci_bcm4377.c
