@@ -576,18 +576,19 @@ items:
     title: "AWDL on BCM4364 and BCM4377"
     state: available
     upstream: submitted
-    version: v3
+    version: v4
     project: Linux kernel
     subsystem: Wi-Fi / brcmfmac
     authors:
       - deqrocks
-    link: "https://lore.kernel.org/all/20261127124104.233236-1-dev@deq.rocks/"
-    updated: "2026-11-27"
+    link: "https://lore.kernel.org/all/20261208122902.176043-1-dev@deq.rocks/"
+    updated: "2026-12-08"
     notes: >-
       brcmfmac creates the AWDL interface, passes its firmware events to
       user space and carries data over awdl0. The t2-drop service drives
       it as macOS does. The vendor commands are the exception agreed for
-      AWDL, v3 covers the review of v2.
+      AWDL, v4 covers the review of v3. All patches but one are acked
+      by Arend van Spriel.
 
   - id: hci-bcm-le-scan
     title: "LE scanning on Broadcom controllers"

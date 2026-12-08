@@ -1,6 +1,6 @@
 # [PATCH wireless-next v3 0/6] wifi: brcmfmac: AWDL for AirDrop on Apple T2 Macs
 
-- Status: submitted
+- Status: superseded by brcmfmac-awdl-v4
 - Version: v3
 - Date: 2026-11-27
 - Base: wireless-next `18d0bedbb5f0`

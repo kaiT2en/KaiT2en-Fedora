@@ -36,10 +36,10 @@ index e5ca0f5..36c6341 100644
  		fwsignal.o
 diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.c
 new file mode 100644
-index 0000000..d92b132
+index 0000000..7a2e000
 --- /dev/null
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.c
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,300 @@
 +// SPDX-License-Identifier: ISC
 +/*
 + * Copyright (c) 2026 Andre Eikmeyer <dev@deq.rocks>
@@ -212,6 +212,14 @@ index 0000000..d92b132
 +	}
 +
 +	spin_lock(&awdl->lock);
++	/*
++	 * The event of an abandoned create can still arrive. A new create
++	 * with the same MAC address would take it as its own.
++	 */
++	if (awdl->abandoned) {
++		spin_unlock(&awdl->lock);
++		return -EBUSY;
++	}
 +	ether_addr_copy(awdl->mac, mac);
 +	awdl->adding = true;
 +	reinit_completion(&awdl->if_event);
@@ -334,10 +342,10 @@ index 0000000..d92b132
 +}
 diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.h
 new file mode 100644
-index 0000000..cac2310
+index 0000000..cf29b4f
 --- /dev/null
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.h
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,54 @@
 +/* SPDX-License-Identifier: ISC */
 +/*
 + * Copyright (c) 2026 Andre Eikmeyer <dev@deq.rocks>
@@ -364,7 +372,8 @@ index 0000000..cac2310
 + * @mac: MAC address requested for the AWDL interface.
 + * @adding: interface_create was sent, its interface event is awaited.
 + * @abandoned: the interface event did not come in time, an AWDL interface
-+ *	with @abandoned_mac that shows up later is removed again.
++ *	with @abandoned_mac that shows up later is removed again. No new
++ *	interface is created until then.
 + * @abandoned_mac: MAC address of the abandoned AWDL interface.
 + * @removing: interface_remove was sent, its interface event is awaited.
 + * @detached: the device goes away, no new AWDL interface is created.
@@ -392,7 +401,7 @@ index 0000000..cac2310
 +
 +#endif /* BRCMFMAC_AWDL_H */
 diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
-index 96bf181..a13b1dc 100644
+index 2e29e5b..d220333 100644
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
 @@ -4248,6 +4248,12 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,

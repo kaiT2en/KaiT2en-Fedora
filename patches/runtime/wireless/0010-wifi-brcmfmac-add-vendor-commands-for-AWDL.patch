@@ -27,10 +27,11 @@ AWDL_STOPPED.
 
 Tested-by: Yossef Osman <Yossef.Osman@proton.me>
 Tested-by: Aditya Garg <aditya.garg@linux.dev>
+Acked-by: Arend van Spriel <arend.vanspriel@broadcom.com>
 Signed-off-by: Andre Eikmeyer <dev@deq.rocks>
 ---
 diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.c
-index e6cdad0..59cd8b4 100644
+index 148cd19..b630703 100644
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.c
 @@ -27,13 +27,17 @@
@@ -235,7 +236,7 @@ index e6cdad0..59cd8b4 100644
  }
  
  /* The firmware interface index of the AWDL interface must be free */
-@@ -248,6 +375,21 @@ int brcmf_awdl_add(struct brcmf_pub *drvr, const u8 *mac,
+@@ -256,6 +383,21 @@ int brcmf_awdl_add(struct brcmf_pub *drvr, const u8 *mac,
  	return 0;
  }
  
@@ -257,7 +258,7 @@ index e6cdad0..59cd8b4 100644
  /**
   * brcmf_awdl_del() - remove the AWDL interface.
   *
-@@ -255,7 +397,8 @@ int brcmf_awdl_add(struct brcmf_pub *drvr, const u8 *mac,
+@@ -263,7 +405,8 @@ int brcmf_awdl_add(struct brcmf_pub *drvr, const u8 *mac,
   *
   * Called with RTNL and the wiphy mutex held. Deletes the flowrings of the
   * AWDL interface, stops AWDL and removes the interface in the firmware and on
@@ -267,7 +268,7 @@ index e6cdad0..59cd8b4 100644
   *
   * Return: 0 or a negative error code.
   */
-@@ -263,6 +406,7 @@ int brcmf_awdl_del(struct brcmf_pub *drvr)
+@@ -271,6 +414,7 @@ int brcmf_awdl_del(struct brcmf_pub *drvr)
  {
  	struct brcmf_awdl *awdl = &drvr->awdl;
  	struct brcmf_if *ifp;
@@ -275,7 +276,7 @@ index e6cdad0..59cd8b4 100644
  	int err;
  
  	ASSERT_RTNL();
-@@ -272,25 +416,24 @@ int brcmf_awdl_del(struct brcmf_pub *drvr)
+@@ -280,25 +424,24 @@ int brcmf_awdl_del(struct brcmf_pub *drvr)
  	if (!ifp)
  		return -ENOENT;
  
@@ -308,7 +309,7 @@ index e6cdad0..59cd8b4 100644
  	awdl->ifp = NULL;
  	spin_unlock(&awdl->lock);
  
-@@ -363,6 +506,541 @@ int brcmf_awdl_decap(struct sk_buff *skb)
+@@ -371,6 +514,544 @@ int brcmf_awdl_decap(struct sk_buff *skb)
  	return 0;
  }
  
@@ -606,7 +607,8 @@ index e6cdad0..59cd8b4 100644
 + * Removes the AWDL interface on the host after the firmware removed it on
 + * its own. It holds RTNL and the wiphy mutex like brcmf_awdl_del(), so the
 + * vendor commands and the delayed works never see the interface go away.
-+ * AWDL_STOPPED is sent once the interface is gone.
++ * AWDL_STOPPED is sent once the interface is gone. A STOP that was accepted
++ * before is taken over, so user space gets a single AWDL_STOPPED.
 + */
 +static void brcmf_awdl_remove_work(struct work_struct *work)
 +{
@@ -620,6 +622,8 @@ index e6cdad0..59cd8b4 100644
 +	/* After a STOP, a suspend or the detach there is nothing left */
 +	spin_lock(&awdl->lock);
 +	gone = awdl->ifp && awdl->fw_removed;
++	if (gone && awdl->op == BRCMF_AWDL_OP_STOP)
++		awdl->op = BRCMF_AWDL_OP_NONE;
 +	spin_unlock(&awdl->lock);
 +	if (gone && !brcmf_awdl_del(drvr))
 +		brcmf_awdl_send_result(drvr, BRCMF_VNDR_EVTS_AWDL_STOPPED,
@@ -850,7 +854,7 @@ index e6cdad0..59cd8b4 100644
  /* Called before the interfaces of the device are removed */
  void brcmf_awdl_detach(struct brcmf_pub *drvr)
  {
-@@ -370,10 +1048,18 @@ void brcmf_awdl_detach(struct brcmf_pub *drvr)
+@@ -378,10 +1059,18 @@ void brcmf_awdl_detach(struct brcmf_pub *drvr)
  
  	rtnl_lock();
  	wiphy_lock(drvr->wiphy);
@@ -870,7 +874,7 @@ index e6cdad0..59cd8b4 100644
 +	cancel_work_sync(&awdl->remove_work);
  }
 diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.h
-index ce5b54d..20767cb 100644
+index 08e996f..9906916 100644
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.h
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.h
 @@ -10,18 +10,27 @@
@@ -904,8 +908,8 @@ index ce5b54d..20767cb 100644
   * @if_event: completed by the interface event of the AWDL interface.
   * @mac: MAC address requested for the AWDL interface.
   * @adding: interface_create was sent, its interface event is awaited.
-@@ -29,9 +38,28 @@ struct sk_buff;
-  *	with @abandoned_mac that shows up later is removed again.
+@@ -30,9 +39,28 @@ struct sk_buff;
+  *	interface is created until then.
   * @abandoned_mac: MAC address of the abandoned AWDL interface.
   * @removing: interface_remove was sent, its interface event is awaited.
 + * @fw_removed: the firmware removed the AWDL interface on its own,
@@ -933,7 +937,7 @@ index ce5b54d..20767cb 100644
   */
  struct brcmf_awdl {
  	spinlock_t lock; /* AWDL state against the event worker */
-@@ -41,9 +69,24 @@ struct brcmf_awdl {
+@@ -42,9 +70,24 @@ struct brcmf_awdl {
  	bool abandoned;
  	u8 abandoned_mac[ETH_ALEN];
  	bool removing;
@@ -958,7 +962,7 @@ index ce5b54d..20767cb 100644
  };
  
  /* Length of the LLC/SNAP and AWDL data header of AWDL data frames */
-@@ -54,9 +97,24 @@ void brcmf_awdl_detach(struct brcmf_pub *drvr);
+@@ -55,9 +98,24 @@ void brcmf_awdl_detach(struct brcmf_pub *drvr);
  int brcmf_awdl_add(struct brcmf_pub *drvr, const u8 *mac,
  		   struct net_device **ndev);
  int brcmf_awdl_del(struct brcmf_pub *drvr);
@@ -984,7 +988,7 @@ index ce5b54d..20767cb 100644
 +
  #endif /* BRCMFMAC_AWDL_H */
 diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
-index a13b1dc..66a52b1 100644
+index d220333..7250db5 100644
 --- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
 +++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
 @@ -4251,8 +4251,7 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
@@ -997,7 +1001,7 @@ index a13b1dc..66a52b1 100644
  
  	/* if the primary net_device is not READY there is nothing
  	 * we can do but pray resume goes smoothly.
-@@ -7708,6 +7707,8 @@ static int brcmf_setup_wiphy(struct wiphy *wiphy, struct brcmf_if *ifp)
+@@ -7715,6 +7714,8 @@ static int brcmf_setup_wiphy(struct wiphy *wiphy, struct brcmf_if *ifp)
  	/* vendor commands/events support */
  	wiphy->vendor_commands = brcmf_vendor_cmds;
  	wiphy->n_vendor_commands = BRCMF_VNDR_CMDS_LAST - 1;

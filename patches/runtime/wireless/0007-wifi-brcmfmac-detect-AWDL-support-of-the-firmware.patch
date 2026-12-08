@@ -10,11 +10,14 @@ interface type 2. The host gives the MAC address, the interface index
 and the BSSID, which the flags 0x2, 0x8 and 0x10 select. Add the
 definitions for the interface type and the two new flags.
 
-The capability alone is not enough. The BCM4350 firmware 7.35.180.133
-lists "awdl" too but answers every interface_create, including the
-version query, with BCME_UNSUPPORTED. Keep the flag only when the
-firmware reports interface_create version 3.
+The BCM4350 firmware 7.35.180.133 lists "awdl" as well and answers
+every interface_create, including the version query, with
+BCME_UNSUPPORTED. Keep the flag only when the firmware reports
+interface_create version 3.
 
+Tested-by: Yossef Osman <Yossef.Osman@proton.me>
+Tested-by: Aditya Garg <aditya.garg@linux.dev>
+Acked-by: Arend van Spriel <arend.vanspriel@broadcom.com>
 Signed-off-by: Andre Eikmeyer <dev@deq.rocks>
 ---
  .../broadcom/brcm80211/brcmfmac/feature.c     | 26 +++++++++++++++++++

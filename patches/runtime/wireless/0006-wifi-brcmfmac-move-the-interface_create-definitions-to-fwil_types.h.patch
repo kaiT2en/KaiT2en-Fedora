@@ -1,11 +1,13 @@
 From: Andre Eikmeyer <dev@deq.rocks>
-Subject: [PATCH] wifi: brcmfmac: move the interface_create definitions to
- fwil_types.h
+Subject: [PATCH] wifi: brcmfmac: move the interface_create definitions to fwil_types.h
 
 The interface_create iovar structures and flags are firmware interface
 types like the others in fwil_types.h. Move them there so code outside
 cfg80211.c can create firmware interfaces as well.
 
+Tested-by: Yossef Osman <Yossef.Osman@proton.me>
+Tested-by: Aditya Garg <aditya.garg@linux.dev>
+Acked-by: Arend van Spriel <arend.vanspriel@broadcom.com>
 Signed-off-by: Andre Eikmeyer <dev@deq.rocks>
 ---
  .../broadcom/brcm80211/brcmfmac/cfg80211.c    | 42 ------------------
