@@ -1,0 +1,98 @@
+From bed60120dca831b2c4f246ee7daf67778afd746a Mon Sep 17 00:00:00 2001
+From: Andre Eikmeyer <dev@deq.rocks>
+Date: Sat, 15 Aug 2026 19:41:39 +0200
+Subject: [PATCH v2] x86/cache: Restore AP cache state while bringing CPUs
+ online on resume
+
+On resume, thaw_secondary_cpus() calls arch_thaw_secondary_cpus_begin(),
+which sets cache_aps_delayed_init. cache_ap_online() then skips the MTRR
+and PAT setup of each AP as it comes online. Once all APs are up,
+arch_thaw_secondary_cpus_end() calls cache_aps_init(). It runs one
+stop_machine() rendezvous in which every online CPU reprograms its MTRRs
+and PAT.
+
+The rendezvous goes back to commit d0af9eed5aa9 ("x86, pat/mtrr:
+Rendezvous all the cpus for MTRR/PAT init"). The SDM requires all CPUs
+to rendezvous while the MTRRs of one CPU change. Back then the handler
+reprogrammed every CPU in the rendezvous. One rendezvous after all APs
+were up was cheaper than one per AP, so boot and resume delayed the AP
+setup.
+
+Since commit 0b9a6a8bedbf ("x86/mtrr: Add a stop_machine() handler
+calling only cache_cpu_init()"), the handler reprograms only the CPU
+that is not online yet, unless the delayed setup is active. CPU hotplug
+takes this path. cache_ap_online() runs stop_machine_from_inactive_cpu(),
+the online CPUs wait and only the incoming AP is reprogrammed.
+
+The delay assumes that the APs come out of S3 with usable MTRRs. Some
+firmware, including that of the Intel Macs, leaves them in a state in
+which the AP runs uncached. Each AP then goes through its whole bring-up
+uncached, one after the other. Resume takes about 3 minutes on a
+MacBookPro16,1 (Core i9-9880H, 16 CPUs) and about 30 seconds on a
+MacBookAir9,1 (Core i5-1038NG7, 8 CPUs).
+
+Drop the x86 thaw hooks. Resume then takes the CPU hotplug path, and
+each AP is reprogrammed in its own rendezvous as it comes online. Boot
+keeps the delayed setup through native_smp_cpus_done(). The boot CPU is
+still restored by cache_bp_restore() in restore_processor_state().
+
+On systems whose firmware keeps the MTRRs, this costs one rendezvous per
+AP instead of one for all. Chen Yu measured the same approach in 2018 on
+an 88-CPU Xeon server. The AP bring-up on resume went from 2.36 s to
+1.76 s on average.
+
+Chris Paulson-Ellis reported the same on a mid-2015 MacBook Pro and
+proposed to set up the APs right away when the MTRRs of the boot CPU
+changed across suspend. This patch does not add such a check. It
+removes the resume special case, so resume takes the same path as CPU
+hotplug.
+
+Tested on a MacBookAir9,1, MacBookPro15,1 and MacBookPro16,1. With the
+patch the 11 APs of a MacBookPro15,1 (Core i7-9750H) come up within
+60 ms.
+
+Link: https://lore.kernel.org/all/20180319041843.28218-1-yu.c.chen@intel.com/
+Link: https://lore.kernel.org/all/20260204-macbook-pro-mtrr-resume-fix-v1-1-25fc4326d06a@paulson-ellis.org/
+Link: https://lore.kernel.org/all/aoCJGj8HixmJ9oaZ@wunner.de/
+Suggested-by: Chen Yu <yu.c.chen@intel.com>
+Signed-off-by: Andre Eikmeyer <dev@deq.rocks>
+---
+v2:
+- Explain why the AP setup is delayed and why the hotplug path covers
+  resume (Borislav, Dave)
+v1: https://lore.kernel.org/all/20261111123747.49446-1-dev@deq.rocks/
+
+After this patch set_cache_aps_delayed_init() is only called from
+cacheinfo.c. I left it exported to keep the change small. I can make it
+static and drop it from asm/cacheinfo.h in this patch or in a follow-up,
+whichever you prefer.
+
+ arch/x86/kernel/smpboot.c | 10 ----------
+ 1 file changed, 10 deletions(-)
+
+diff --git a/arch/x86/kernel/smpboot.c b/arch/x86/kernel/smpboot.c
+index dcbaf3f27..bb3fc9a7c 100644
+--- a/arch/x86/kernel/smpboot.c
++++ b/arch/x86/kernel/smpboot.c
+@@ -1251,16 +1251,6 @@ void __init native_smp_prepare_cpus(unsigned int max_cpus)
+ 	snp_set_wakeup_secondary_cpu();
+ }
+ 
+-void arch_thaw_secondary_cpus_begin(void)
+-{
+-	set_cache_aps_delayed_init(true);
+-}
+-
+-void arch_thaw_secondary_cpus_end(void)
+-{
+-	cache_aps_init();
+-}
+-
+ /*
+  * Early setup to make printk work.
+  */
+
+base-commit: d40169131a939bd22f44888ff15c5ba96d59cdd6
+-- 
+2.56.1
+
