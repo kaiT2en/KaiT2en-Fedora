@@ -355,7 +355,7 @@ items:
   - id: navi14-mbp161-trained-uclk
     title: "Navi14 memory clock levels on MacBookPro16,1"
     state: available
-    upstream: submitted
+    upstream: merged
     version: v1
     project: Linux kernel
     subsystem: DRM / amdgpu
