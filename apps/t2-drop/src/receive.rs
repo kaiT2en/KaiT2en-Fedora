@@ -254,6 +254,11 @@ fn read_request(r: &mut impl BufRead) -> Result<Option<Request>> {
             r.read_exact(&mut body[start..])?;
             line.clear();
             r.read_line(&mut line)?;
+            // An iPhone sends the whole archive and then waits for the reply
+            // before it sends the terminating chunk.
+            if path == "/Upload" && dvzip_ends_archive(&body) && unpack(&body, content_type.as_deref()).is_ok() {
+                break;
+            }
         }
     } else if let Some(n) = length {
         if n > MAX_BODY {
@@ -323,6 +328,28 @@ fn dvzip(mut body: &[u8]) -> Result<Vec<u8>> {
         body = &body[4 + len..];
     }
     Ok(out)
+}
+
+/// Whether the body ends at a DVZip chunk boundary and its last chunk
+/// holds the cpio trailer, so unpacking the whole upload is worth a try.
+fn dvzip_ends_archive(mut body: &[u8]) -> bool {
+    let mut last = None;
+    while let Some(header) = body.get(..4) {
+        let header = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        let Some(chunk) = body.get(4..4 + (header & 0x7fff_ffff) as usize) else { return false };
+        last = Some((header, chunk));
+        body = &body[4 + chunk.len()..];
+    }
+    let Some((header, chunk)) = last else { return false };
+    let mut data = Vec::new();
+    if !body.is_empty() {
+        return false;
+    } else if header & 0x8000_0000 != 0 {
+        data.extend_from_slice(chunk);
+    } else if ZlibDecoder::new(chunk).take(0x20000).read_to_end(&mut data).is_err() {
+        return false;
+    }
+    data.windows(10).any(|w| w == b"TRAILER!!!")
 }
 
 /// Regular files of an odc (070707) or newc (070701, 070702) cpio archive.
