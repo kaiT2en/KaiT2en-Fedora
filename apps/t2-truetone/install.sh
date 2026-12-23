@@ -88,6 +88,9 @@ replace_autobrightness() {
 }
 
 [[ -n "$TARGET_USER" && "$TARGET_USER" != root ]] || fail "t2-truetone must be built for the user who invoked sudo"
+if command -v kwin_wayland >/dev/null 2>&1 && [[ ! -f /usr/include/kwin/config-kwin.h ]]; then
+	warn "kwin-devel is not installed; run scripts/fedora/install-dependencies.sh to build the KWin True Tone plugin"
+fi
 build_cargo_project "$APP_DIR" "$TARGET_USER" || fail "t2-truetone build failed"
 make -C "$APP_DIR" install || fail "t2-truetone installation failed"
 replace_autobrightness

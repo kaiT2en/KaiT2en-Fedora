@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 T2 TrueTone KDE Contributors
+#
+# Rebuilds and installs t2truetone_kwin.so whenever KWin / kwin-devel updates.
+# Triggered automatically by t2-truetone-kwin-rebuild.path and at boot by
+# t2-truetone-kwin-rebuild.service. Pass --force to rebuild unconditionally.
+set -euo pipefail
+
+if [[ -n "${T2_TRUETONE_KWIN_SRC:-}" ]]; then
+    SRC_DIR="$T2_TRUETONE_KWIN_SRC"
+elif [[ -f /usr/local/src/t2-truetone-kwin/CMakeLists.txt ]]; then
+    SRC_DIR="/usr/local/src/t2-truetone-kwin"
+else
+    SRC_DIR="/usr/src/t2-truetone-kwin"
+fi
+STATE_DIR="/var/lib/t2-truetone"
+STAMP_FILE="$STATE_DIR/kwin-plugin-version"
+CONFIG_H="/usr/include/kwin/config-kwin.h"
+FORCE=0
+
+if [[ "${1:-}" == "--force" ]]; then
+    FORCE=1
+fi
+
+log() {
+    echo "t2-truetone-kwin-rebuild: $*"
+}
+
+if [[ ! -f "$SRC_DIR/CMakeLists.txt" ]]; then
+    log "plugin source not found at $SRC_DIR; skipping"
+    exit 0
+fi
+
+if [[ ! -f "$CONFIG_H" ]]; then
+    log "kwin-devel headers not installed ($CONFIG_H missing); skipping"
+    exit 0
+fi
+
+KWIN_VER=$(sed -n 's/^#define KWIN_PLUGIN_VERSION_STRING "\(.*\)"/\1/p' "$CONFIG_H" | head -n1)
+if [[ -z "$KWIN_VER" ]]; then
+    log "could not parse KWIN_PLUGIN_VERSION_STRING from $CONFIG_H"
+    exit 1
+fi
+
+# Resolve Qt6 plugin directory cleanly across Fedora/Arch/openSUSE/Debian layouts.
+PLUGIN_DIR=""
+if command -v qtpaths6 >/dev/null 2>&1; then
+    QT_PLUGINS=$(qtpaths6 --plugin-dir 2>/dev/null || true)
+    [[ -n "$QT_PLUGINS" ]] && PLUGIN_DIR="$QT_PLUGINS/kwin/plugins"
+fi
+if [[ -z "$PLUGIN_DIR" ]]; then
+    for cand in /usr/lib64/qt6/plugins/kwin/plugins /usr/lib/qt6/plugins/kwin/plugins /usr/lib/x86_64-linux-gnu/qt6/plugins/kwin/plugins; do
+        if [[ -d "$cand" ]]; then
+            PLUGIN_DIR="$cand"
+            break
+        fi
+    done
+fi
+PLUGIN_SO="${PLUGIN_DIR}/t2truetone_kwin.so"
+
+# Fast exit when the installed plugin already matches KWIN_PLUGIN_VERSION_STRING.
+if (( FORCE == 0 )) && [[ -f "$STAMP_FILE" ]] && [[ -f "$PLUGIN_SO" ]]; then
+    BUILT_VER=$(cat "$STAMP_FILE" 2>/dev/null || true)
+    if [[ "$BUILT_VER" == "$KWIN_VER" ]] && grep -aFq "org.kde.kwin.PluginFactoryInterface${KWIN_VER}" "$PLUGIN_SO" 2>/dev/null; then
+        exit 0
+    fi
+fi
+
+# Verify runtime KWin binary version matches kwin-devel (guards mid-transaction triggers).
+if command -v rpm >/dev/null 2>&1; then
+    RPM_KWIN=$(rpm -q --qf '%{VERSION}' kwin 2>/dev/null || true)
+    RPM_DEVEL=$(rpm -q --qf '%{VERSION}' kwin-devel 2>/dev/null || true)
+    if [[ -n "$RPM_KWIN" && -n "$RPM_DEVEL" && "$RPM_KWIN" != "$RPM_DEVEL" ]]; then
+        log "waiting for kwin ($RPM_KWIN) and kwin-devel ($RPM_DEVEL) versions to match"
+        exit 0
+    fi
+fi
+
+for tool in cmake ninja c++; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        log "missing build tool '$tool'; install cmake, ninja-build, and gcc-c++"
+        exit 1
+    fi
+done
+
+BUILD_DIR=$(mktemp -d /tmp/t2-truetone-kwin-build.XXXXXX)
+trap 'rm -rf "$BUILD_DIR"' EXIT
+
+log "building t2truetone_kwin.so for KWin $KWIN_VER..."
+cmake -S "$SRC_DIR" -B "$BUILD_DIR" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr
+cmake --build "$BUILD_DIR"
+cmake --install "$BUILD_DIR"
+
+mkdir -p "$STATE_DIR"
+printf '%s\n' "$KWIN_VER" > "$STAMP_FILE"
+log "installed t2truetone_kwin.so for KWin $KWIN_VER"

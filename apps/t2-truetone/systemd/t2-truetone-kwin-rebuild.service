@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 T2 TrueTone KDE Contributors
+[Unit]
+Description=Rebuild T2 TrueTone KWin plugin for current KWin version
+After=local-fs.target
+Before=display-manager.service
+ConditionPathExists=/usr/local/src/t2-truetone-kwin/CMakeLists.txt
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/t2-truetone-kwin-rebuild
+
+[Install]
+WantedBy=multi-user.target

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 André Eikmeyer <andre.eikmeyer@kait2en.org>
+// Copyright (C) 2026 T2 TrueTone KDE Contributors
 
 //! Automatic display brightness for T2 Intel Macs, following macOS.
 //!
@@ -9,16 +10,17 @@
 //! the brightness by hand pauses the automatics, and one second after the
 //! last movement the curve learns the new point.
 //!
-//! On GNOME the service writes through mutter with gnome-shell's own
-//! automatics off. Its shell extension moves the slider along, so the slider
-//! and the brightness keys always start from the real brightness.
-//!
-//! This was the standalone t2-autobrightness service. It runs as a thread of
-//! the t2-truetone daemon and gets its lux from the shared sensor poller.
+//! - On GNOME the service writes through mutter with gnome-shell's own
+//!   automatics off, and its shell extension keeps the slider synced.
+//! - On KDE Plasma 6 the service writes through PowerDevil's
+//!   `org.kde.ScreenBrightness` API (`SetBrightnessWithContext` with
+//!   `SuppressIndicator`), which automatically keeps Plasma's slider synced
+//!   and tags manual changes via `source_client_context`.
 
 pub mod backlight;
 pub mod curve;
 pub mod gnome;
+pub mod kde;
 pub mod shell;
 
 use std::env;
@@ -35,6 +37,9 @@ use zbus::blocking::Connection;
 
 use backlight::Backlight;
 use curve::Curve;
+use kde::KdeBacklight;
+
+use crate::desktop::Desktop;
 
 const COMMIT_DELAY: Duration = Duration::from_secs(1);
 const MIN_STEP: Duration = Duration::from_millis(10);
@@ -43,15 +48,13 @@ const DEAD_BAND: f32 = 0.2;
 const STEPS_PER_UNIT: f32 = 1024.0;
 pub const EXTENSION: &str = "kait2en-autobrightness@kait2en";
 
-/// The built-in panel: written through mutter, read back from the kernel.
-/// Brightness inside the service is linear, `raw / max`.
-struct Panel<'a> {
+struct GnomePanel<'a> {
     connection: &'a Connection,
     backlight: Backlight,
     actual: PathBuf,
 }
 
-impl<'a> Panel<'a> {
+impl<'a> GnomePanel<'a> {
     fn find(connection: &'a Connection, backlight: Backlight) -> Result<Self> {
         let read = |path: &Path| fs::read_to_string(path).ok()?.trim().parse::<i32>().ok();
         let device = fs::read_dir("/sys/class/backlight")
@@ -59,7 +62,7 @@ impl<'a> Panel<'a> {
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
             .find(|device| read(&device.join("max_brightness")) == Some(backlight.max))
             .ok_or_else(|| anyhow!("no backlight device with max {}", backlight.max))?;
-        Ok(Panel { connection, backlight, actual: device.join("actual_brightness") })
+        Ok(GnomePanel { connection, backlight, actual: device.join("actual_brightness") })
     }
 
     fn linear(&self) -> Result<f32> {
@@ -75,8 +78,6 @@ impl<'a> Panel<'a> {
         ((linear * self.backlight.max as f32).round() as i32).clamp(self.backlight.min, self.backlight.max)
     }
 
-    /// mutter hands out a new serial when the monitor setup changes, so a
-    /// refused write is retried once with fresh data.
     fn show(&mut self, linear: f32) -> Result<()> {
         let value = self.raw(linear);
         if backlight::set(self.connection, &self.backlight, value).is_ok() {
@@ -84,6 +85,69 @@ impl<'a> Panel<'a> {
         }
         self.backlight = backlight::read(self.connection)?.ok_or_else(|| anyhow!("the built-in backlight is gone"))?;
         backlight::set(self.connection, &self.backlight, value)
+    }
+}
+
+struct KdePanel<'a> {
+    connection: &'a Connection,
+    backlight: KdeBacklight,
+}
+
+impl<'a> KdePanel<'a> {
+    fn linear(&self) -> Result<f32> {
+        kde::read_linear(self.connection, &self.backlight)
+    }
+
+    fn min_linear(&self) -> f32 {
+        self.backlight.min as f32 / self.backlight.max as f32
+    }
+
+    fn raw(&self, linear: f32) -> i32 {
+        ((linear * self.backlight.max as f32).round() as i32).clamp(self.backlight.min, self.backlight.max)
+    }
+
+    fn show(&mut self, linear: f32) -> Result<()> {
+        let value = self.raw(linear);
+        if kde::set_raw(self.connection, &self.backlight, value).is_ok() {
+            return Ok(());
+        }
+        self.backlight = kde::refresh(self.connection)?;
+        kde::set_raw(self.connection, &self.backlight, value)
+    }
+}
+
+enum Panel<'a> {
+    Gnome(GnomePanel<'a>),
+    Kde(KdePanel<'a>),
+}
+
+impl<'a> Panel<'a> {
+    fn linear(&self) -> Result<f32> {
+        match self {
+            Panel::Gnome(p) => p.linear(),
+            Panel::Kde(p) => p.linear(),
+        }
+    }
+
+    fn min_linear(&self) -> f32 {
+        match self {
+            Panel::Gnome(p) => p.min_linear(),
+            Panel::Kde(p) => p.min_linear(),
+        }
+    }
+
+    fn raw(&self, linear: f32) -> i32 {
+        match self {
+            Panel::Gnome(p) => p.raw(linear),
+            Panel::Kde(p) => p.raw(linear),
+        }
+    }
+
+    fn show(&mut self, linear: f32) -> Result<()> {
+        match self {
+            Panel::Gnome(p) => p.show(linear),
+            Panel::Kde(p) => p.show(linear),
+        }
     }
 }
 
@@ -141,54 +205,76 @@ pub struct Live {
 }
 
 /// Run until `stop` is set. Lux arrives on `lux` from the shared sensor.
-pub fn run(lux: Receiver<f32>, stop: Arc<AtomicBool>, live: Arc<Mutex<Live>>) -> Result<()> {
+pub fn run(desktop: Desktop, lux: Receiver<f32>, stop: Arc<AtomicBool>, live: Arc<Mutex<Live>>) -> Result<()> {
     let state = state_dir()?;
     fs::create_dir_all(&state).with_context(|| format!("creating {}", state.display()))?;
     migrate(&state);
     let curve_path = state.join("curve");
-    let saved_settings = state.join("gnome-settings");
 
-    // Without a controllable built-in panel there is nothing to do.
     let connection = Connection::session().context("connecting to the session bus")?;
-    let Some(backlight) = backlight::read(&connection)? else {
-        return unsupported("mutter reports no built-in backlight");
-    };
-    let mut panel = match Panel::find(&connection, backlight) {
-        Ok(panel) => panel,
-        Err(error) => return unsupported(&format!("{error:#}")),
-    };
     let product = fs::read_to_string("/sys/class/dmi/id/product_name").unwrap_or_default();
     let product = product.trim();
     let curve = Curve::load(&curve_path).unwrap_or_else(|| Curve::factory(product));
-    log(&format!(
-        "{product}, {} range {}..{}, curve {curve:?}",
-        panel.backlight.connector, panel.backlight.min, panel.backlight.max
-    ));
 
-    gnome::take_over(&saved_settings)?;
-    if let Err(error) = gnome::enable_extension(EXTENSION) {
-        log(&format!("enabling the shell extension failed: {error:#}"));
+    match desktop {
+        Desktop::Gnome => {
+            let saved_settings = state.join("gnome-settings");
+            let Some(backlight) = backlight::read(&connection)? else {
+                return unsupported("mutter reports no built-in backlight");
+            };
+            let panel = match GnomePanel::find(&connection, backlight) {
+                Ok(panel) => panel,
+                Err(error) => return unsupported(&format!("{error:#}")),
+            };
+            log(&format!(
+                "{product}, {} range {}..{}, curve {curve:?}",
+                panel.backlight.connector, panel.backlight.min, panel.backlight.max
+            ));
+            gnome::take_over(&saved_settings)?;
+            if let Err(error) = gnome::enable_extension(EXTENSION) {
+                log(&format!("enabling the shell extension failed: {error:#}"));
+            }
+            shell::disable_auto_target(&connection)?;
+            let (manual_sender, manual) = mpsc::channel();
+            shell::watch(manual_sender);
+            let mut panel = Panel::Gnome(panel);
+            let result = run_loop(lux, manual, &stop, &live, &mut panel, curve, &curve_path);
+            if let Err(error) = gnome::restore(&saved_settings) {
+                log(&format!("restoring GNOME settings failed: {error:#}"));
+            }
+            *live.lock().unwrap() = Live::default();
+            result
+        }
+        Desktop::Kde => {
+            let saved_settings = state.join("kde-autobrightness");
+            let Some(backlight) = kde::find_internal(&connection)? else {
+                return unsupported("PowerDevil reports no built-in backlight");
+            };
+            log(&format!(
+                "{product}, KDE {} ({}) range {}..{}, curve {curve:?}",
+                backlight.dbus_name, backlight.label, backlight.min, backlight.max
+            ));
+            kde::take_over_autobrightness(&saved_settings);
+            let (manual_sender, manual) = mpsc::channel();
+            kde::watch(backlight.dbus_name.clone(), manual_sender);
+            let mut panel = Panel::Kde(KdePanel { connection: &connection, backlight });
+            let result = run_loop(lux, manual, &stop, &live, &mut panel, curve, &curve_path);
+            kde::restore_autobrightness(&saved_settings);
+            *live.lock().unwrap() = Live::default();
+            result
+        }
     }
-    shell::disable_auto_target(&connection)?;
-    let result = run_loop(lux, &stop, &live, &mut panel, curve, &curve_path);
-    if let Err(error) = gnome::restore(&saved_settings) {
-        log(&format!("restoring GNOME settings failed: {error:#}"));
-    }
-    *live.lock().unwrap() = Live::default();
-    result
 }
 
 fn run_loop(
     readings: Receiver<f32>,
+    manual: Receiver<()>,
     stop: &AtomicBool,
     live: &Mutex<Live>,
     panel: &mut Panel,
     mut curve: Curve,
     curve_path: &Path,
 ) -> Result<()> {
-    let (manual_sender, manual) = mpsc::channel();
-    shell::watch(manual_sender);
-
     let mut ramp: Option<Ramp> = None;
     let mut commit_at: Option<Instant> = None;
     let mut lux: Option<f32> = None;
@@ -233,7 +319,7 @@ fn run_loop(
             // The T2 only reports real changes, so every macOS event retargets.
             // Polling sees every sample, so a running fade only restarts when
             // its own target is off by the dead band.
-            let reference = ramp.as_ref().map_or(current, |active| active.target);
+            let reference = ramp.as_ref().map_or(current, |active| active.target).max(1e-6);
             let same_raw = panel.raw(target) == panel.raw(current);
             if !same_raw && (force || (target - reference).abs() / reference >= DEAD_BAND) {
                 let next = Ramp::new(current, target, now);
