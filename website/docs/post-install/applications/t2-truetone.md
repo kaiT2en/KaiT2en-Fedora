@@ -5,15 +5,16 @@
 T2 TrueTone keeps the white of the display paper white in any light, warms
 it in the evening and sets the display brightness from the ambient light.
 T2 TrueTone uses the ambient light sensor of the T2 and is installed with
-GNOME on the T2 MacBooks, the iMac20,1 and the iMac Pro.
+GNOME or KDE Plasma (Wayland) on the T2 MacBooks, the iMac20,1 and the iMac
+Pro.
 
 After the first installation it is off. Open T2 TrueTone and press Start
 next to Service. This starts the user service `t2-truetone.service`, which
 also runs after the next login. Stop turns it off again.
 
-While it runs, GNOME Night Light, GNOME's automatic brightness and the
-dimming of the screen when idle are turned off, the app says so at the top.
-Each comes back when its feature is switched off in the app.
+While it runs, the desktop's built-in Night Light and automatic brightness
+are turned off or inhibited (and idle dimming on GNOME), as the app notes at
+the top. Each comes back when its feature is switched off in the app.
 
 ## True Tone
 
@@ -24,7 +25,13 @@ it, warmer under lamps, cooler in daylight.
   on the slider. Lower values keep the display closer to neutral white.
 - Transition sets how long the display takes to settle after the light
   changes.
-- In dim light the white settles on a fixed warm white.
+- In dim light the white settles smoothly toward a fixed warm white.
+
+On KDE Plasma, white-point gains are applied on the internal panel through
+the `t2truetone_kwin` KWin plugin. Because KWin plugins are tied to the
+installed KWin version, `t2-truetone-kwin-rebuild.path` and
+`t2-truetone-kwin-rebuild.service` automatically rebuild the plugin whenever
+Fedora updates KWin.
 
 ## Evening mode
 
@@ -42,8 +49,10 @@ Adjusts the display brightness to the ambient light the way macOS does.
 - Setting the brightness by hand pauses it. One second later it learns the
   new brightness for the current light and keeps following from there.
 - The slider and the brightness keys always start from the real brightness.
-  The GNOME Shell extension KaiT2en Auto Brightness keeps the slider in sync
-  and is switched on with auto brightness.
+  On GNOME, the GNOME Shell extension KaiT2en Auto Brightness keeps the slider
+  in sync and is switched on with auto brightness. On KDE Plasma, PowerDevil's
+  `org.kde.ScreenBrightness` API updates the brightness silently without an
+  OSD while keeping Plasma's brightness slider in sync.
 
 The learned curve is in `~/.local/state/t2-truetone/brightness/curve`.
 Deleting it while the service is stopped starts again from the factory curve

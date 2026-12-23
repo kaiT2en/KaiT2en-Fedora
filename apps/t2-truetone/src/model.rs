@@ -25,8 +25,10 @@ const LAB_WHITE: Vec3 = [95.05, 100.0, 108.9];
 const LUX_BRIGHT: f64 = 35000.0;
 const LUX_LOW: f64 = 10.0;
 const LUX_HIGH: f64 = 15.0;
-const LUX_COLD_GATE: f64 = 2.0;
-const CCT_COLD: f64 = 6000.0;
+const LUX_COLD_LOW: f64 = 1.5;
+const LUX_COLD_HIGH: f64 = 5.0;
+const CCT_COLD_LOW: f64 = 5500.0;
+const CCT_COLD_HIGH: f64 = 6500.0;
 
 const ELLIPSE_CENTER: [f64; 2] = [3.117, 11.655];
 const ELLIPSE_AXES: [f64; 2] = [36.332, 16.077];
@@ -235,13 +237,23 @@ pub fn reduction(a: f64, b: f64, s: f64) -> f64 {
     }
 }
 
+fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// Restricted ambient chromaticity (steps 1 to 3).
 pub fn ambient_xy(locus: &Locus, lux: f64, xy: Xy, cct: f64) -> Xy {
     if lux >= LUX_BRIGHT {
         return D65;
     }
     let cct1 = if xy[1] >= 0.1958 { mccamy(xy) } else { cct };
-    let fixed = if cct1 >= CCT_COLD && lux > LUX_COLD_GATE { D65 } else { WARM };
+    let cold_w = smoothstep(LUX_COLD_LOW, LUX_COLD_HIGH, lux)
+        * smoothstep(CCT_COLD_LOW, CCT_COLD_HIGH, cct1);
+    let fixed = [
+        WARM[0] + cold_w * (D65[0] - WARM[0]),
+        WARM[1] + cold_w * (D65[1] - WARM[1]),
+    ];
     let p = if lux <= LUX_LOW {
         fixed
     } else if lux < LUX_HIGH {
@@ -318,18 +330,38 @@ mod tests {
     #[test]
     fn continuous_over_lux() {
         let locus = Locus::new();
-        let xy = planck_xy(3000.0);
+        for temp in [3000.0, 6500.0, 7500.0] {
+            let xy = planck_xy(temp);
+            let mut prev: Option<Vec3> = None;
+            let mut lux = 0.0;
+            while lux < 40.0 {
+                let g = white_gains(&lab_to_xyz(&adapted_lab(&ambient_lab(&locus, lux, xy, temp), 0.2)));
+                if let Some(p) = prev {
+                    for i in 0..3 {
+                        assert!((g[i] - p[i]).abs() < 2e-3, "jump at temp={temp} lux={lux}");
+                    }
+                }
+                prev = Some(g);
+                lux += 0.01;
+            }
+        }
+    }
+
+    #[test]
+    fn continuous_over_cct_in_dim_light() {
+        let locus = Locus::new();
         let mut prev: Option<Vec3> = None;
-        let mut lux = 0.0;
-        while lux < 40.0 {
-            let g = white_gains(&lab_to_xyz(&adapted_lab(&ambient_lab(&locus, lux, xy, 3000.0), 0.2)));
+        let mut temp = 3000.0;
+        while temp <= 8000.0 {
+            let xy = planck_xy(temp);
+            let g = white_gains(&lab_to_xyz(&adapted_lab(&ambient_lab(&locus, 3.0, xy, temp), 0.2)));
             if let Some(p) = prev {
                 for i in 0..3 {
-                    assert!((g[i] - p[i]).abs() < 1e-3);
+                    assert!((g[i] - p[i]).abs() < 5e-3, "jump at temp={temp}");
                 }
             }
             prev = Some(g);
-            lux += 0.01;
+            temp += 10.0;
         }
     }
 }

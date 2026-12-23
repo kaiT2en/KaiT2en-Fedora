@@ -11,6 +11,7 @@ use adw::prelude::*;
 use gtk4::glib;
 
 use t2_truetone::config;
+use t2_truetone::desktop::{self, Desktop};
 use t2_truetone::model::DEFAULT_STRENGTH;
 use t2_truetone::{SERVICE, status};
 
@@ -57,8 +58,12 @@ fn build(app: &adw::Application) {
         }
     };
 
+    let banner_text = match desktop::detect() {
+        Desktop::Kde => "KDE Night Light and built-in auto brightness are paused while T2 TrueTone is active",
+        Desktop::Gnome => "GNOME Night Light and auto brightness are turned off while T2 TrueTone is active",
+    };
     let banner = gtk4::Label::builder()
-        .label("GNOME Night Light and auto brightness are turned off while T2 TrueTone is active")
+        .label(banner_text)
         .wrap(true)
         .justify(gtk4::Justification::Center)
         .margin_top(12)

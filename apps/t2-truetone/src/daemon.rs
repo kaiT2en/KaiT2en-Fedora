@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 André Eikmeyer <andre.eikmeyer@kait2en.org>
-//! Session daemon: sensor in, gamma LUT and brightness target out, at 10 Hz.
+// Copyright (C) 2026 T2 TrueTone KDE Contributors
+//! Session daemon: sensor in, display color gains and brightness target out, at 10 Hz.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 
 use crate::als::{self, Sample};
 use crate::autobright;
 use crate::config::{self, Config};
+use crate::desktop::{self, Desktop, NightLight};
 use crate::gamma::{self, Base, LUT_LEN};
-use crate::gnome;
+use crate::kwin::Kwin;
 use crate::model::{self, Locus, Vec3};
 use crate::mutter::{Mutter, Panel};
 use crate::night;
@@ -22,6 +25,44 @@ use crate::status::{self, Status};
 const TICK: Duration = Duration::from_millis(100);
 const CHECK_EVERY: Duration = Duration::from_secs(3);
 const GAIN_EPS: f64 = 2e-4;
+/// Rolling median window over 2 Hz ALS samples (~2.5 s) to reject transient
+/// low-light chromaticity spikes without lagging sustained lighting changes.
+const FILTER_WINDOW: usize = 5;
+
+struct SampleFilter {
+    window: VecDeque<Sample>,
+}
+
+impl SampleFilter {
+    fn new() -> Self {
+        SampleFilter { window: VecDeque::with_capacity(FILTER_WINDOW) }
+    }
+
+    fn push(&mut self, s: Sample) -> Sample {
+        if self.window.len() == FILTER_WINDOW {
+            self.window.pop_front();
+        }
+        self.window.push_back(s);
+        let median = |mut vals: Vec<f64>| -> f64 {
+            vals.sort_by(|a, b| a.total_cmp(b));
+            let mid = vals.len() / 2;
+            if vals.len() % 2 == 1 {
+                vals[mid]
+            } else {
+                0.5 * (vals[mid - 1] + vals[mid])
+            }
+        };
+        Sample {
+            lux: median(self.window.iter().map(|x| x.lux).collect()),
+            xy: [
+                median(self.window.iter().map(|x| x.xy[0]).collect()),
+                median(self.window.iter().map(|x| x.xy[1]).collect()),
+            ],
+            cct: median(self.window.iter().map(|x| x.cct).collect()),
+            at: s.at,
+        }
+    }
+}
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -29,7 +70,7 @@ extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
-struct Output {
+struct MutterOutput {
     mutter: Mutter,
     panel: Panel,
     base: Base,
@@ -37,7 +78,7 @@ struct Output {
     checked: Instant,
 }
 
-impl Output {
+impl MutterOutput {
     fn open() -> Result<Self> {
         let mutter = Mutter::connect()?;
         let panel = mutter.panel()?;
@@ -49,7 +90,7 @@ impl Output {
         } else {
             gamma::load_base().unwrap_or_else(gamma::identity)
         };
-        Ok(Output { mutter, panel, base, sent: None, checked: Instant::now() })
+        Ok(MutterOutput { mutter, panel, base, sent: None, checked: Instant::now() })
     }
 
     /// Re-read the panel and detect a LUT that mutter rewrote on its own.
@@ -97,11 +138,95 @@ impl Output {
     }
 }
 
-fn gnome_sync(c: &Config) {
-    if c.true_tone || c.night {
-        gnome::take_over(gnome::NIGHT_LIGHT);
-    } else {
-        gnome::give_back(gnome::NIGHT_LIGHT);
+struct KwinOutput {
+    kwin: Kwin,
+    sent: Option<[f64; 3]>,
+    checked: Instant,
+}
+
+impl KwinOutput {
+    fn open() -> Result<Self> {
+        let kwin = Kwin::connect()?;
+        Ok(KwinOutput { kwin, sent: None, checked: Instant::now() })
+    }
+
+    fn check(&mut self) -> Result<()> {
+        self.checked = Instant::now();
+        if !self.kwin.has_internal_output()? {
+            return Err(anyhow!("built-in panel is no longer active in KWin"));
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, gains: [f64; 3]) -> Result<()> {
+        if let Some(s) = self.sent {
+            if (0..3).all(|i| (s[i] - gains[i]).abs() < GAIN_EPS) {
+                return Ok(());
+            }
+        }
+        self.kwin.set_channel_factors(gains)?;
+        self.sent = Some(gains);
+        Ok(())
+    }
+
+    /// Fade back to neutral white over about 1.5 s, then release KWin control.
+    fn restore(&mut self) {
+        let from = self.sent.unwrap_or([1.0; 3]);
+        for i in 1..=15 {
+            let t = i as f64 / 15.0;
+            let k = t * t * (3.0 - 2.0 * t);
+            let g = [0, 1, 2].map(|c| from[c] + (1.0 - from[c]) * k);
+            if let Err(e) = self.kwin.set_channel_factors(g) {
+                eprintln!("t2-truetone: could not restore KWin channel factors: {e:#}");
+                return;
+            }
+            std::thread::sleep(TICK);
+        }
+        if let Err(e) = self.kwin.reset() {
+            eprintln!("t2-truetone: could not reset KWin TrueTone plugin: {e:#}");
+        }
+    }
+}
+
+enum Output {
+    Mutter(MutterOutput),
+    Kwin(KwinOutput),
+}
+
+impl Output {
+    fn open(desktop: Desktop) -> Result<Self> {
+        match desktop {
+            Desktop::Gnome => Ok(Output::Mutter(MutterOutput::open()?)),
+            Desktop::Kde => Ok(Output::Kwin(KwinOutput::open()?)),
+        }
+    }
+
+    fn checked(&self) -> Instant {
+        match self {
+            Output::Mutter(o) => o.checked,
+            Output::Kwin(o) => o.checked,
+        }
+    }
+
+    fn check(&mut self) -> Result<()> {
+        match self {
+            Output::Mutter(o) => o.check(),
+            Output::Kwin(o) => o.check(),
+        }
+    }
+
+    fn apply(&mut self, gains: [f64; 3]) -> Result<()> {
+        match self {
+            Output::Mutter(o) => o.apply(gains),
+            Output::Kwin(o) => o.apply(gains),
+        }
+    }
+
+    fn restore(&mut self) {
+        match self {
+            Output::Mutter(o) => o.restore(),
+            Output::Kwin(o) => o.restore(),
+        }
     }
 }
 
@@ -133,19 +258,19 @@ struct Brightness {
 }
 
 impl Brightness {
-    fn start(live: Arc<Mutex<autobright::Live>>) -> Self {
+    fn start(desktop: Desktop, live: Arc<Mutex<autobright::Live>>) -> Self {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let handle = std::thread::spawn(move || {
-            if let Err(e) = autobright::run(rx, flag, live) {
+            if let Err(e) = autobright::run(desktop, rx, flag, live) {
                 autobright::log(&format!("{e:#}"));
             }
         });
         Brightness { tx, stop, handle }
     }
 
-    /// Stop and wait, which gives GNOME its settings back.
+    /// Stop and wait, which gives the desktop environment its settings back.
     fn stop(self) {
         self.stop.store(true, Ordering::SeqCst);
         if self.handle.join().is_err() {
@@ -159,22 +284,27 @@ pub fn run() -> Result<()> {
         libc::signal(libc::SIGTERM, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);
     }
+    let desktop = desktop::detect();
+    eprintln!("t2-truetone: starting daemon (desktop: {desktop:?})");
+
     let (tx, rx) = mpsc::channel::<Sample>();
     std::thread::spawn(move || als::run(vec![tx]));
 
     let locus = Locus::new();
     let mut cfg = config::load();
     let mut cfg_mtime = config::mtime();
-    gnome_sync(&cfg);
+    let mut night_light = NightLight::new(desktop);
+    night_light.sync(cfg.true_tone || cfg.night);
 
     let mut out: Option<Output> = None;
     let mut out_retry = Instant::now();
     let mut last_err: Option<String> = None;
+    let mut sample_filter = SampleFilter::new();
     let mut sample: Option<Sample> = None;
     let d65_lab = model::lab(&model::xy_to_xyz(model::D65, 100.0));
     let mut lab_state: Option<Vec3> = Some(d65_lab);
     let live = Arc::new(Mutex::new(autobright::Live::default()));
-    let mut bright: Option<Brightness> = cfg.auto_brightness.then(|| Brightness::start(live.clone()));
+    let mut bright: Option<Brightness> = cfg.auto_brightness.then(|| Brightness::start(desktop, live.clone()));
     let mut last = Instant::now();
     let mut last_status = Instant::now() - Duration::from_secs(10);
     let mut status_failed = false;
@@ -189,17 +319,17 @@ pub fn run() -> Result<()> {
             cfg_mtime = m;
             let new = config::load();
             if new.auto_brightness && bright.is_none() {
-                bright = Some(Brightness::start(live.clone()));
+                bright = Some(Brightness::start(desktop, live.clone()));
             } else if !new.auto_brightness {
                 if let Some(b) = bright.take() {
                     b.stop();
                 }
             }
             cfg = new;
-            gnome_sync(&cfg);
+            night_light.sync(cfg.true_tone || cfg.night);
         }
         while let Ok(s) = rx.try_recv() {
-            sample = Some(s);
+            sample = Some(sample_filter.push(s));
             // The thread ends on its own when there is no panel to control.
             if bright.as_ref().is_some_and(|b| b.tx.send(s.lux as f32).is_err()) {
                 if let Some(b) = bright.take() {
@@ -222,7 +352,7 @@ pub fn run() -> Result<()> {
         gains = gains.map(|v| v / gm);
 
         if out.is_none() && out_retry <= Instant::now() {
-            match Output::open() {
+            match Output::open(desktop) {
                 Ok(o) => {
                     out = Some(o);
                     last_err = None;
@@ -235,7 +365,7 @@ pub fn run() -> Result<()> {
         }
         if let Some(o) = out.as_mut() {
             let mut res = Ok(());
-            if o.checked.elapsed() >= CHECK_EVERY {
+            if o.checked().elapsed() >= CHECK_EVERY {
                 res = o.check();
             }
             if res.is_ok() {
@@ -285,10 +415,37 @@ pub fn run() -> Result<()> {
     if let Some(o) = out.as_mut() {
         o.restore();
     }
+    drop(night_light);
     if let Err(e) = std::fs::remove_file(status::path()) {
         if e.kind() != std::io::ErrorKind::NotFound {
             eprintln!("t2-truetone: could not remove {}: {e}", status::path().display());
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn median_filter_rejects_low_light_spikes() {
+        let mut f = SampleFilter::new();
+        let mk = |lux, x, y, cct| Sample { lux, xy: [x, y], cct, at: Instant::now() };
+        for _ in 0..4 {
+            f.push(mk(3.0, 0.386, 0.471, 4026.0));
+        }
+        // Single noisy spike should not shift the filtered reading.
+        let out = f.push(mk(2.3, 0.327, 0.628, 6788.0));
+        assert!((out.lux - 3.0).abs() < 1e-9);
+        assert!((out.cct - 4026.0).abs() < 1e-9);
+        assert!((out.xy[0] - 0.386).abs() < 1e-9);
+
+        // Sustained lighting change shifts cleanly after 3 of 5 samples.
+        f.push(mk(45.0, 0.313, 0.329, 6500.0));
+        f.push(mk(45.0, 0.313, 0.329, 6500.0));
+        let settled = f.push(mk(45.0, 0.313, 0.329, 6500.0));
+        assert!((settled.lux - 45.0).abs() < 1e-9);
+        assert!((settled.cct - 6500.0).abs() < 1e-9);
+    }
 }

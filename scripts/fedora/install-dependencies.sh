@@ -63,6 +63,28 @@ packages=(
 # nautilus-python extension, which only matters where Nautilus is installed.
 rpm -q nautilus >/dev/null 2>&1 && packages+=(nautilus-python)
 
+# T2 TrueTone builds a native KWin color-pipeline plugin on KDE Plasma (and
+# automatically rebuilds it across KWin updates via a systemd path unit).
+if has_ambient_light_sensor && { command -v kwin_wayland >/dev/null 2>&1 || rpm -q kwin >/dev/null 2>&1; }; then
+	packages+=(
+		cmake
+		ninja-build
+		extra-cmake-modules
+		kwin-devel
+		qt6-qtbase-devel
+		qt6-qtbase-private-devel
+		qt6-qtdeclarative-devel
+		kf6-kconfig-devel
+		kf6-kcoreaddons-devel
+		kf6-kwindowsystem-devel
+		wayland-devel
+		libepoxy-devel
+		libdrm-devel
+		vulkan-loader-devel
+		vulkan-headers
+	)
+fi
+
 failed_packages=()
 for package in "${packages[@]}"; do
 	if ! dnf install -y "$package"; then
