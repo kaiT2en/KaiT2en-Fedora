@@ -24,11 +24,22 @@ const NLA_F_NESTED: u16 = 0x8000;
 const SOL_NETLINK: i32 = 270;
 const NETLINK_ADD_MEMBERSHIP: i32 = 1;
 
+const NL80211_CMD_GET_REG: u8 = 31;
 const NL80211_CMD_VENDOR: u8 = 103;
 const NL80211_ATTR_IFINDEX: u16 = 3;
+const NL80211_ATTR_REG_ALPHA2: u16 = 33;
+const NL80211_ATTR_REG_RULES: u16 = 34;
 const NL80211_ATTR_VENDOR_ID: u16 = 195;
 const NL80211_ATTR_VENDOR_SUBCMD: u16 = 196;
 const NL80211_ATTR_VENDOR_DATA: u16 = 197;
+
+const NL80211_ATTR_REG_RULE_FLAGS: u16 = 1;
+const NL80211_ATTR_FREQ_RANGE_START: u16 = 2;
+const NL80211_ATTR_FREQ_RANGE_END: u16 = 3;
+const NL80211_ATTR_FREQ_RANGE_MAX_BW: u16 = 4;
+const NL80211_ATTR_POWER_RULE_MAX_EIRP: u16 = 6;
+const NL80211_RRF_DFS: u32 = 0x10;
+const NL80211_RRF_NO_IR: u32 = 0x80;
 
 const BROADCOM_OUI: u32 = 0x001018;
 
@@ -58,6 +69,7 @@ const ATTR_IFINDEX: u16 = 8;
 const ATTR_PEER_IES: u16 = 9;
 const ATTR_FRAME: u16 = 10;
 const ATTR_ROLE: u16 = 11;
+const ATTR_CHAN: u16 = 12;
 
 /// How long AWDL_START and AWDL_STOP may take, the driver waits up to 2 s
 /// for each firmware interface event.
@@ -176,6 +188,21 @@ pub enum Event {
     Role(u32),
 }
 
+/// Global Wi-Fi regulatory info used to choose the regional AWDL 5 GHz channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegInfo {
+    /// Two-letter ISO-3166 alpha2 country code (e.g. *b"AU", *b"DE").
+    pub alpha2: [u8; 2],
+    /// True when 5 GHz Channel 149 (5735-5815 MHz @ 80 MHz) is allowed at >= 20 dBm
+    /// without DFS or NO_IR (AU, US, CA, NZ, etc.); false in EU/ETSI (Channel 44).
+    pub chan149_allowed: bool,
+}
+
+impl RegInfo {
+    pub fn awdl_chan(&self) -> u8 {
+        if self.chan149_allowed { 149 } else { 44 }
+    }
+}
 /// The master to synchronize to.
 #[derive(Debug, Clone, Copy)]
 pub struct Master {
@@ -280,14 +307,64 @@ impl Nl80211 {
         bail!("no result event from the driver")
     }
 
+    /// Queries the kernel's global regulatory domain (`NL80211_CMD_GET_REG`).
+    pub fn reg_info(&mut self) -> Result<RegInfo> {
+        let family = self.family;
+        let reply = self.request_raw(family, NL80211_CMD_GET_REG, &[]).context("nl80211 GET_REG")?;
+        let alpha2 = reply
+            .get(&NL80211_ATTR_REG_ALPHA2)
+            .and_then(|v| v.get(..2))
+            .map(|v| [v[0], v[1]])
+            .unwrap_or(*b"00");
+        let mut chan149_allowed = false;
+        if let Some(rules_raw) = reply.get(&NL80211_ATTR_REG_RULES) {
+            for rule_bytes in parse_attrs(rules_raw).values() {
+                let r = parse_attrs(rule_bytes);
+                let flags = attr_u32(&r, NL80211_ATTR_REG_RULE_FLAGS).unwrap_or(0);
+                let start = attr_u32(&r, NL80211_ATTR_FREQ_RANGE_START).unwrap_or(0);
+                let end = attr_u32(&r, NL80211_ATTR_FREQ_RANGE_END).unwrap_or(0);
+                let max_bw = attr_u32(&r, NL80211_ATTR_FREQ_RANGE_MAX_BW).unwrap_or(0);
+                let max_eirp = attr_u32(&r, NL80211_ATTR_POWER_RULE_MAX_EIRP).unwrap_or(0);
+                if reg_rule_allows_chan149(flags, start, end, max_bw, max_eirp) {
+                    chan149_allowed = true;
+                    break;
+                }
+            }
+        }
+        Ok(RegInfo { alpha2, chan149_allowed })
+    }
+
     /// Creates the AWDL interface with `mac` and starts AWDL with the TLVs
-    /// of awdl_payload and awdl_oob_af_auto. Returns the ifindex of awdl0.
-    pub fn start(&mut self, mac: [u8; 6], payload: &[u8], oob: &[u8]) -> Result<u32> {
+    /// of awdl_payload and awdl_oob_af_auto. Returns `(ifindex, effective_chan)`.
+    /// Passes optional 5 GHz social/data channel `chan` (44 or 149) and falls
+    /// back without it (channel 44) on older kernels that reject ATTR_CHAN.
+    pub fn start(&mut self, mac: [u8; 6], payload: &[u8], oob: &[u8], chan: Option<u8>) -> Result<(u32, u8)> {
         let mut d = attr(ATTR_ADDR, &mac);
         d.extend(attr(ATTR_PAYLOAD, payload));
         d.extend(attr(ATTR_OOB, oob));
+        if let Some(ch) = chan {
+            let mut with_chan = d.clone();
+            with_chan.extend(attr(ATTR_CHAN, &[ch]));
+            match self.vendor_wait(CMD_AWDL_START, &with_chan, EVT_AWDL_STARTED) {
+                Ok(Event::Started { status: 0, ifindex }) => return Ok((ifindex, ch)),
+                Ok(Event::Started { status, .. }) => {
+                    return Err(io::Error::from_raw_os_error(-status)).context("AWDL start");
+                }
+                Err(err)
+                    if err
+                        .chain()
+                        .find_map(|c| c.downcast_ref::<io::Error>())
+                        .and_then(io::Error::raw_os_error)
+                        == Some(libc::EINVAL) =>
+                {
+                    // Older brcmfmac without BRCMF_AWDL_ATTR_CHAN: fall back cleanly
+                }
+                Err(err) => return Err(err).context("AWDL start"),
+                _ => unreachable!(),
+            }
+        }
         match self.vendor_wait(CMD_AWDL_START, &d, EVT_AWDL_STARTED).context("AWDL start")? {
-            Event::Started { status: 0, ifindex } => Ok(ifindex),
+            Event::Started { status: 0, ifindex } => Ok((ifindex, 44)),
             Event::Started { status, .. } => Err(io::Error::from_raw_os_error(-status)).context("AWDL start"),
             _ => unreachable!(),
         }
@@ -353,6 +430,31 @@ impl Nl80211 {
             return Err(io::Error::last_os_error()).context("join the nl80211 vendor group");
         }
         Ok(EventSocket { fd, primary: self.primary })
+    }
+}
+
+fn reg_rule_allows_chan149(flags: u32, start_khz: u32, end_khz: u32, max_bw_khz: u32, max_eirp_mbm: u32) -> bool {
+    (flags & (NL80211_RRF_DFS | NL80211_RRF_NO_IR)) == 0
+        && start_khz <= 5_735_000
+        && end_khz >= 5_815_000
+        && max_bw_khz >= 80_000
+        && max_eirp_mbm >= 2_000
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_chan149_for_au_us_and_chan44_for_eu_world() {
+        // AU: 5730-5850 @ 80 MHz, 36 dBm, no DFS/NO_IR -> ch 149
+        assert!(reg_rule_allows_chan149(0, 5_730_000, 5_850_000, 80_000, 3_600));
+        // US: 5735-5835 @ 80 MHz, 30 dBm -> ch 149
+        assert!(reg_rule_allows_chan149(0, 5_735_000, 5_835_000, 80_000, 3_000));
+        // DE/EU SRD: 5725-5875 @ 80 MHz, 14 dBm (1400 mBm) -> ch 44
+        assert!(!reg_rule_allows_chan149(0, 5_725_000, 5_875_000, 80_000, 1_400));
+        // World 00: NO_IR set -> ch 44
+        assert!(!reg_rule_allows_chan149(NL80211_RRF_NO_IR, 5_735_000, 5_835_000, 80_000, 3_000));
     }
 }
 

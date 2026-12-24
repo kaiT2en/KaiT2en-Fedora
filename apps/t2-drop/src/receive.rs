@@ -8,11 +8,12 @@
 //! asks for nor checks a client certificate. Only regular files of the
 //! uploaded archive are kept, paths with ".." or a leading "/" are dropped.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv6Addr, SocketAddrV6, TcpListener, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::read::{GzDecoder, ZlibDecoder};
@@ -25,8 +26,12 @@ use crate::airdrop::File;
 
 /// Largest request body accepted, the files are held in memory.
 const MAX_BODY: usize = 2 << 30;
-/// How long a connection may stay idle, the ask waits for the user.
-const IDLE: Duration = Duration::from_secs(180);
+/// How long a connection may stay idle between requests or stalled mid-read.
+/// User approval on /Ask blocks in the D-Bus call (AGENT_TIMEOUT), not on TCP I/O.
+const IDLE: Duration = Duration::from_secs(30);
+/// How long an accepted /Ask stays matchable if the sender opens a fresh
+/// connection for /Upload from the same AWDL IPv6 address.
+const ACCEPTED_ASK_TTL: Duration = Duration::from_secs(60);
 
 /// What the sender asks for.
 #[derive(Debug, Clone)]
@@ -49,14 +54,43 @@ pub trait Handler: Send + Sync {
     fn transfer(&self, active: bool);
 }
 
-/// Reports the end of an accepted transfer however its connection ends.
-struct Transfer<'a>(&'a dyn Handler);
+/// Reports the end of an accepted transfer once it completes or the connection ends.
+struct Transfer(Arc<dyn Handler>);
 
-impl Drop for Transfer<'_> {
+impl Transfer {
+    fn start(handler: Arc<dyn Handler>) -> Self {
+        handler.transfer(true);
+        Self(handler)
+    }
+}
+
+impl Drop for Transfer {
     fn drop(&mut self) {
         self.0.transfer(false);
     }
 }
+
+type SharedTransfer = Arc<Mutex<Option<Transfer>>>;
+
+/// Releases a shared transfer guard as soon as an /Upload request finishes
+/// (or errors out), even when the /Ask keep-alive socket stays open.
+struct ClearOnDrop(Option<SharedTransfer>);
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        if let Some(shared) = self.0.take() {
+            *shared.lock().unwrap() = None;
+        }
+    }
+}
+
+struct PendingAsk {
+    ask: Ask,
+    transfer: Weak<Mutex<Option<Transfer>>>,
+    accepted_at: Instant,
+}
+
+type AcceptedAsks = Arc<Mutex<HashMap<Ipv6Addr, PendingAsk>>>;
 
 pub struct Server {
     listener: TcpListener,
@@ -87,6 +121,7 @@ impl Server {
             warn!("AirDrop server: {err}");
             return;
         }
+        let accepted_asks: AcceptedAsks = Arc::default();
         while !stop.load(Ordering::Relaxed) {
             let stream = match self.listener.accept() {
                 Ok((stream, _)) => stream,
@@ -104,10 +139,15 @@ impl Server {
             }
             let config = self.config.clone();
             let handler = handler.clone();
+            let accepted_asks = accepted_asks.clone();
             std::thread::spawn(move || {
+                let peer_ip = stream.peer_addr().ok().and_then(|a| match a {
+                    std::net::SocketAddr::V6(v6) => Some(*v6.ip()),
+                    _ => None,
+                });
                 let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-                if let Err(err) = serve_connection(stream, config, handler.as_ref()) {
-                    debug!("AirDrop connection {peer}: {err:#}");
+                if let Err(err) = serve_connection(stream, peer_ip, config, handler, &accepted_asks) {
+                    warn!("AirDrop connection {peer}: {err:#}");
                 }
             });
         }
@@ -120,58 +160,111 @@ struct Request {
     body: Vec<u8>,
 }
 
-fn serve_connection(tcp: TcpStream, config: Arc<ServerConfig>, handler: &dyn Handler) -> Result<()> {
+fn serve_connection(
+    tcp: TcpStream,
+    peer_ip: Option<Ipv6Addr>,
+    config: Arc<ServerConfig>,
+    handler: Arc<dyn Handler>,
+    accepted_asks: &AcceptedAsks,
+) -> Result<()> {
     tcp.set_read_timeout(Some(IDLE))?;
     tcp.set_write_timeout(Some(IDLE))?;
     let conn = ServerConnection::new(config)?;
-    let mut tls = StreamOwned::new(conn, tcp);
+    // Keep ONE persistent BufReader for the whole connection so pipelined
+    // /Upload bytes read ahead after /Ask are never dropped!
+    let mut reader = BufReader::new(StreamOwned::new(conn, tcp));
     let mut ask: Option<(Ask, bool)> = None;
-    let mut transfer = None;
+    let mut transfer: Option<SharedTransfer> = None;
     loop {
-        let request = {
-            let mut reader = BufReader::new(&mut tls);
-            match read_request(&mut reader)? {
-                Some(r) => r,
-                None => return Ok(()),
-            }
+        let request = match read_request_stream(&mut reader)? {
+            Some(r) => r,
+            None => return Ok(()),
         };
         debug!("AirDrop {} {} bytes", request.path, request.body.len());
+        let mut upload_guard = ClearOnDrop(None);
         let (status, body) = match request.path.as_str() {
-            "/Discover" => (200, plist_reply(handler, Dictionary::new())?),
+            "/Discover" => (200, plist_reply(handler.as_ref(), Dictionary::new())?),
             "/Ask" => {
                 let a = parse_ask(&request.body)?;
                 info!("AirDrop from {} ({}): {:?}", a.sender_name, a.sender_model, a.files);
                 let accepted = handler.ask(&a);
-                ask = Some((a, accepted));
-                if accepted && transfer.is_none() {
-                    handler.transfer(true);
-                    transfer = Some(Transfer(handler));
-                }
                 if accepted {
-                    (200, plist_reply(handler, Dictionary::new())?)
+                    // Release any stale guard on this connection before starting a new one.
+                    if let Some(old) = transfer.take() {
+                        *old.lock().unwrap() = None;
+                    }
+                    let shared: SharedTransfer = Arc::new(Mutex::new(Some(Transfer::start(handler.clone()))));
+                    if let Some(ip) = peer_ip {
+                        let mut map = accepted_asks.lock().unwrap();
+                        map.retain(|_, p| p.accepted_at.elapsed() < ACCEPTED_ASK_TTL);
+                        map.insert(
+                            ip,
+                            PendingAsk {
+                                ask: a.clone(),
+                                transfer: Arc::downgrade(&shared),
+                                accepted_at: Instant::now(),
+                            },
+                        );
+                    }
+                    transfer = Some(shared);
+                } else if let Some(ip) = peer_ip {
+                    accepted_asks.lock().unwrap().remove(&ip);
+                }
+                ask = Some((a, accepted));
+                if accepted {
+                    (200, plist_reply(handler.as_ref(), Dictionary::new())?)
                 } else {
                     (403, Vec::new())
                 }
             }
-            "/Upload" => match &ask {
-                Some((a, true)) => {
-                    info!("AirDrop upload {:?}, {} bytes", request.content_type, request.body.len());
-                    match unpack(&request.body, request.content_type.as_deref()) {
-                        Ok(files) => {
-                            handler.deliver(a, files)?;
-                            (200, Vec::new())
+            "/Upload" => {
+                let matched = match ask.take() {
+                    Some((a, true)) => {
+                        if let Some(ip) = peer_ip {
+                            accepted_asks.lock().unwrap().remove(&ip);
                         }
-                        Err(err) => {
-                            warn!("AirDrop upload: {err:#}");
-                            (415, Vec::new())
+                        let shared = transfer
+                            .take()
+                            .filter(|s| s.lock().unwrap().is_some())
+                            .unwrap_or_else(|| Arc::new(Mutex::new(Some(Transfer::start(handler.clone())))));
+                        Some((a, shared))
+                    }
+                    Some((_, false)) => None,
+                    None => peer_ip.and_then(|ip| {
+                        let mut map = accepted_asks.lock().unwrap();
+                        map.retain(|_, p| p.accepted_at.elapsed() < ACCEPTED_ASK_TTL);
+                        map.remove(&ip).map(|p| {
+                            let shared = p
+                                .transfer
+                                .upgrade()
+                                .filter(|s| s.lock().unwrap().is_some())
+                                .unwrap_or_else(|| Arc::new(Mutex::new(Some(Transfer::start(handler.clone())))));
+                            (p.ask, shared)
+                        })
+                    }),
+                };
+                match matched {
+                    Some((a, shared)) => {
+                        upload_guard.0 = Some(shared);
+                        info!("AirDrop upload {:?}, {} bytes", request.content_type, request.body.len());
+                        match unpack(&request.body, request.content_type.as_deref()) {
+                            Ok(files) => {
+                                handler.deliver(&a, files)?;
+                                (200, Vec::new())
+                            }
+                            Err(err) => {
+                                warn!("AirDrop upload: {err:#}");
+                                (415, Vec::new())
+                            }
                         }
                     }
+                    None => (403, Vec::new()),
                 }
-                _ => (403, Vec::new()),
-            },
+            }
             _ => (404, Vec::new()),
         };
-        write_reply(&mut tls, status, &body)?;
+        write_reply(reader.get_mut(), status, &body)?;
+        // `upload_guard` drops here, releasing `incoming` immediately after /Upload finishes.
     }
 }
 
@@ -202,11 +295,24 @@ fn write_reply(w: &mut impl Write, status: u16, body: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Reads one request, None when the peer closed the connection.
-fn read_request(r: &mut impl BufRead) -> Result<Option<Request>> {
+/// Reads one HTTP request from a persistent `BufReader<S>`, answering
+/// `Expect: 100-continue` before reading the body if the sender requested it.
+fn read_request_stream<S: Read + Write>(reader: &mut BufReader<S>) -> Result<Option<Request>> {
     let mut line = String::new();
-    if r.read_line(&mut line)? == 0 {
-        return Ok(None);
+    match reader.read_line(&mut line) {
+        Ok(0) => return Ok(None),
+        Ok(_) => {}
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => return Err(err.into()),
     }
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or_default().to_owned();
@@ -217,9 +323,12 @@ fn read_request(r: &mut impl BufRead) -> Result<Option<Request>> {
     let mut length = None;
     let mut chunked = false;
     let mut content_type = None;
+    let mut expect_continue = false;
     loop {
         line.clear();
-        r.read_line(&mut line)?;
+        if reader.read_line(&mut line)? == 0 {
+            bail!("unexpected EOF in headers for {path}");
+        }
         let l = line.trim_end();
         if l.is_empty() {
             break;
@@ -232,18 +341,32 @@ fn read_request(r: &mut impl BufRead) -> Result<Option<Request>> {
                 chunked = true;
             } else if k.eq_ignore_ascii_case("content-type") {
                 content_type = Some(v.to_owned());
+            } else if k.eq_ignore_ascii_case("expect") && v.to_ascii_lowercase().contains("100-continue") {
+                expect_continue = true;
             }
         }
+    }
+    if expect_continue {
+        let w = reader.get_mut();
+        w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        w.flush()?;
     }
     let mut body = Vec::new();
     if chunked {
         loop {
             line.clear();
-            r.read_line(&mut line)?;
+            if reader.read_line(&mut line)? == 0 {
+                bail!("unexpected EOF in chunked body for {path}");
+            }
             let size = usize::from_str_radix(line.trim().split(';').next().unwrap_or("0"), 16)?;
             if size == 0 {
-                line.clear();
-                r.read_line(&mut line)?;
+                // Drain optional trailer headers until empty line
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line)? == 0 || line.trim_end().is_empty() {
+                        break;
+                    }
+                }
                 break;
             }
             if body.len() + size > MAX_BODY {
@@ -251,16 +374,18 @@ fn read_request(r: &mut impl BufRead) -> Result<Option<Request>> {
             }
             let start = body.len();
             body.resize(start + size, 0);
-            r.read_exact(&mut body[start..])?;
+            reader.read_exact(&mut body[start..])?;
             line.clear();
-            r.read_line(&mut line)?;
+            if reader.read_line(&mut line)? == 0 {
+                bail!("unexpected EOF after chunk for {path}");
+            }
         }
     } else if let Some(n) = length {
         if n > MAX_BODY {
             bail!("request body too large");
         }
         body.resize(n, 0);
-        r.read_exact(&mut body)?;
+        reader.read_exact(&mut body)?;
     }
     Ok(Some(Request { path, content_type, body }))
 }
@@ -444,5 +569,81 @@ mod tests {
         assert!(safe_path("../etc/passwd").is_none());
         assert!(safe_path("/etc/passwd").is_none());
         assert!(safe_path("a/../../b").is_none());
+    }
+
+    #[test]
+    fn persistent_reader_keeps_pipelined_upload_and_handles_100_continue() {
+        struct MemStream {
+            input: std::io::Cursor<Vec<u8>>,
+            written: Vec<u8>,
+        }
+        impl Read for MemStream {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.input.read(buf)
+            }
+        }
+        impl Write for MemStream {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.written.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Two requests pipelined back-to-back in a single buffer, second with Expect: 100-continue
+        let wire = concat!(
+            "POST /Ask HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc",
+            "POST /Upload HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\nhello"
+        )
+        .as_bytes()
+        .to_vec();
+        let mut reader = BufReader::new(MemStream {
+            input: std::io::Cursor::new(wire),
+            written: Vec::new(),
+        });
+        let r1 = read_request_stream(&mut reader).unwrap().unwrap();
+        assert_eq!(r1.path, "/Ask");
+        assert_eq!(r1.body, b"abc");
+        assert!(reader.get_ref().written.is_empty());
+
+        let r2 = read_request_stream(&mut reader).unwrap().unwrap();
+        assert_eq!(r2.path, "/Upload");
+        assert_eq!(r2.body, b"hello");
+        assert_eq!(reader.get_ref().written, b"HTTP/1.1 100 Continue\r\n\r\n");
+
+        assert!(read_request_stream(&mut reader).unwrap().is_none());
+    }
+
+    #[test]
+    fn shared_transfer_releases_once_when_cleared_across_connections() {
+        use std::sync::atomic::AtomicI32;
+        struct CountingHandler(AtomicI32);
+        impl Handler for CountingHandler {
+            fn name(&self) -> String { "Test".into() }
+            fn ask(&self, _: &Ask) -> bool { true }
+            fn deliver(&self, _: &Ask, _: Vec<File>) -> Result<()> { Ok(()) }
+            fn transfer(&self, active: bool) {
+                self.0.fetch_add(if active { 1 } else { -1 }, Ordering::SeqCst);
+            }
+        }
+        let h = Arc::new(CountingHandler(AtomicI32::new(0)));
+        let shared: SharedTransfer = Arc::new(Mutex::new(Some(Transfer::start(h.clone()))));
+        assert_eq!(h.0.load(Ordering::SeqCst), 1);
+
+        // Simulate conn 1 keeping `shared` alive on an idle keep-alive socket while
+        // conn 2 finishes /Upload and drops its `ClearOnDrop`.
+        let conn1_hold = shared.clone();
+        {
+            let _upload_guard = ClearOnDrop(Some(shared));
+            assert_eq!(h.0.load(Ordering::SeqCst), 1);
+        }
+        // Released immediately even though conn 1 is still open!
+        assert_eq!(h.0.load(Ordering::SeqCst), 0);
+
+        // Dropping conn 1 later does NOT double-decrement.
+        drop(conn1_hold);
+        assert_eq!(h.0.load(Ordering::SeqCst), 0);
     }
 }
