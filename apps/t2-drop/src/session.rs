@@ -17,14 +17,23 @@ use log::{info, warn};
 use rand::RngCore;
 
 use crate::airdrop::{File, Receiver, SendProgress};
-use crate::awdl::{Awdl, Service, link_local, mac_str};
+use crate::awdl::{Awdl, MAX_FW_PEERS, Service, link_local, mac_str};
 use crate::nl80211::Nl80211;
 use crate::receive::{Handler, Server};
 
 /// How often the AWDL requests are sent again, as macOS does.
 const REFRESH: Duration = Duration::from_millis(2500);
-/// Attempts of /Discover, each with a 3 s connect timeout and a 1 s pause.
-const DISCOVER_ATTEMPTS: u32 = 20;
+/// Attempts of /Discover, each with a 1.5 s connect timeout and a 0.25 s pause.
+const DISCOVER_ATTEMPTS: u32 = 10;
+/// Pause between /Discover retries.
+const DISCOVER_RETRY_PAUSE: Duration = Duration::from_millis(250);
+/// Wait before retrying /Discover on an unreachable peer whose service instance
+/// has not changed, avoiding continuous TCP SYN storms against neighbors.
+const DISCOVER_FAIL_COOLDOWN: Duration = Duration::from_secs(15);
+/// Clear cached receivers once nobody has been browsing for this long (e.g.
+/// while AWDL stays up for receiving), since iOS closes port 8770 when our
+/// BLE wake beacon is off.
+const IDLE_RECEIVER_CLEAR: Duration = Duration::from_secs(15);
 /// How long a receiver may stay silent before it is dropped.
 const RECEIVER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Time the user on the receiver has to accept.
@@ -64,6 +73,8 @@ impl Session {
         primary: &str,
         handler: Arc<dyn Handler>,
         receiving: Arc<AtomicBool>,
+        browsing: Arc<AtomicBool>,
+        busy: Arc<AtomicBool>,
         changed: impl Fn(Vec<ReceiverInfo>) + Send + 'static,
     ) -> Result<Self> {
         let primary = ifindex(primary)?;
@@ -87,7 +98,7 @@ impl Session {
         });
         let thread_stop = stop.clone();
         let thread = std::thread::spawn(move || {
-            run(awdl, ev_rx, request_rx, &thread_stop, &receiving, &listening, changed);
+            run(awdl, ev_rx, request_rx, thread_stop, &receiving, &browsing, &listening, &busy, changed);
         });
         Ok(Self { stop, requests, thread: Some(thread) })
     }
@@ -119,22 +130,33 @@ fn run(
     mut awdl: Awdl,
     events: mpsc::Receiver<crate::nl80211::Event>,
     requests: mpsc::Receiver<SendRequest>,
-    stop: &AtomicBool,
+    stop: Arc<AtomicBool>,
     receiving: &AtomicBool,
+    browsing: &AtomicBool,
     listening: &AtomicBool,
+    busy: &AtomicBool,
     changed: impl Fn(Vec<ReceiverInfo>),
 ) {
     let instance = random_instance();
     let mut advertised = false;
-    let (found_tx, found_rx) = mpsc::channel::<([u8; 6], u16, Option<String>)>();
+    let (found_tx, found_rx) = mpsc::channel::<([u8; 6], String, u16, Option<String>)>();
+    let (dead_tx, dead_rx) = mpsc::channel::<[u8; 6]>();
     let mut last_refresh = Instant::now();
+    let mut browsing_idle_since: Option<Instant> = None;
     let mut asked: HashSet<[u8; 6]> = HashSet::new();
+    let mut discover_cooldown: HashMap<[u8; 6], (String, Instant)> = HashMap::new();
     let mut known: HashMap<[u8; 6], Known> = HashMap::new();
     let mut published: Vec<ReceiverInfo> = Vec::new();
     while !stop.load(Ordering::Relaxed) {
-        if let Ok(ev) = events.recv_timeout(Duration::from_millis(100)) {
-            if let Err(err) = awdl.handle_event(&ev) {
+        let transfer_active = busy.load(Ordering::Relaxed);
+        if let Ok(ev) = events.recv_timeout(Duration::from_millis(50)) {
+            if let Err(err) = awdl.handle_event(&ev, transfer_active) {
                 warn!("{err:#}");
+            }
+            while let Ok(ev) = events.try_recv() {
+                if let Err(err) = awdl.handle_event(&ev, transfer_active) {
+                    warn!("{err:#}");
+                }
             }
         }
         awdl.retry_sync();
@@ -164,67 +186,116 @@ fn run(
         }
 
         // Senders connect to the own server, their replies need the
-        // neighbour entry and the firmware peer entry as well
+        // neighbour entry and the firmware peer entry as well. Only consider
+        // the top MAX_FW_PEERS most-recently-seen peers as unpinned so they
+        // never thrash or evict pinned AirDrop receivers.
         if advertised {
-            let macs: Vec<_> = awdl.peers.keys().copied().collect();
-            for mac in macs {
-                if let Err(err) = awdl.add_peer(mac) {
+            let mut macs: Vec<([u8; 6], Option<Instant>)> =
+                awdl.peers.iter().map(|(mac, p)| (*mac, p.last_seen)).collect();
+            macs.sort_by(|a, b| b.1.cmp(&a.1));
+            macs.truncate(MAX_FW_PEERS);
+            for (mac, _) in macs {
+                if let Err(err) = awdl.add_peer(mac, false) {
                     warn!("peer {}: {err:#}", mac_str(&mac));
                 }
             }
         }
 
-        // Ask every new AirDrop receiver for its name
-        let new: Vec<_> = awdl
-            .peers
-            .values()
-            .filter(|p| !asked.contains(&p.mac))
-            .filter_map(|p| p.airdrop.as_ref().map(|a| (p.mac, a.1)))
-            .collect();
-        for (mac, port) in new {
-            asked.insert(mac);
-            if let Err(err) = awdl.add_peer(mac) {
-                warn!("peer {}: {err:#}", mac_str(&mac));
-                continue;
-            }
-            let Ok(receiver) = Receiver::new(&link_local(&mac), awdl.ifindex, port) else { continue };
-            let tx = found_tx.clone();
-            std::thread::spawn(move || {
-                // The link local address of awdl0 is unusable until its
-                // duplicate address detection ends, so retry for a while.
-                let mut name = None;
-                for attempt in 1..=DISCOVER_ATTEMPTS {
-                    match receiver.discover() {
-                        Ok(n) => {
-                            name = n;
-                            break;
-                        }
-                        Err(err) if attempt == DISCOVER_ATTEMPTS => {
-                            warn!("discover {}: {err:#}", mac_str(&mac));
-                        }
-                        Err(err) => {
-                            log::debug!("waiting for {} ({err})", mac_str(&mac));
-                            std::thread::sleep(Duration::from_secs(1));
-                        }
+        // Ask every new AirDrop receiver for its name only while a caller is
+        // browsing/sending, and back off unreachable neighbors unless their
+        // AirDrop service instance changes (e.g. switched to Everyone).
+        let is_browsing = browsing.load(Ordering::Relaxed);
+        if is_browsing {
+            browsing_idle_since = None;
+            let now = Instant::now();
+            discover_cooldown.retain(|_, (_, until)| *until > now);
+            let new: Vec<_> = awdl
+                .peers
+                .values()
+                .filter(|p| !asked.contains(&p.mac))
+                .filter_map(|p| p.airdrop.as_ref().map(|a| (p.mac, a.0.clone(), a.1)))
+                .filter(|(mac, inst, _)| {
+                    discover_cooldown
+                        .get(mac)
+                        .is_none_or(|(prev_inst, until)| prev_inst != inst || now >= *until)
+                })
+                .collect();
+            for (mac, inst, port) in new {
+                match awdl.add_peer(mac, true) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(err) => {
+                        warn!("peer {}: {err:#}", mac_str(&mac));
+                        continue;
                     }
                 }
-                let _ = tx.send((mac, port, name));
-            });
+                let Ok(receiver) = Receiver::new(&link_local(&mac), awdl.ifindex, port) else { continue };
+                asked.insert(mac);
+                discover_cooldown.remove(&mac);
+                let tx = found_tx.clone();
+                let thread_stop = stop.clone();
+                std::thread::spawn(move || {
+                    // The link local address of awdl0 is unusable until its
+                    // duplicate address detection ends, so retry for a while.
+                    let mut name = None;
+                    for attempt in 1..=DISCOVER_ATTEMPTS {
+                        if thread_stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        match receiver.discover() {
+                            Ok(n) => {
+                                name = n;
+                                break;
+                            }
+                            Err(err) if attempt == DISCOVER_ATTEMPTS => {
+                                warn!("discover {}: {err:#}", mac_str(&mac));
+                            }
+                            Err(err) => {
+                                log::debug!("waiting for {} ({err})", mac_str(&mac));
+                                std::thread::sleep(DISCOVER_RETRY_PAUSE);
+                            }
+                        }
+                    }
+                    let _ = tx.send((mac, inst, port, name));
+                });
+            }
+        } else if !known.is_empty() {
+            let since = *browsing_idle_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= IDLE_RECEIVER_CLEAR {
+                for mac in known.keys().copied().collect::<Vec<_>>() {
+                    awdl.clear_airdrop(&mac);
+                }
+                known.clear();
+                asked.clear();
+                discover_cooldown.clear();
+                browsing_idle_since = None;
+            }
+        } else {
+            discover_cooldown.retain(|_, (_, until)| *until > Instant::now());
         }
-        while let Ok((mac, port, name)) = found_rx.try_recv() {
+        while let Ok(mac) = dead_rx.try_recv() {
+            if known.remove(&mac).is_some() {
+                info!("dropping unreachable AirDrop receiver ({})", mac_str(&mac));
+            }
+            asked.remove(&mac);
+            discover_cooldown.remove(&mac);
+            awdl.clear_airdrop(&mac);
+        }
+        while let Ok((mac, inst, port, name)) = found_rx.try_recv() {
             match name {
                 Some(name) => {
                     info!("AirDrop receiver {name} ({})", mac_str(&mac));
                     known.insert(mac, Known { name, port });
                 }
-                // Try again when it shows up the next time
+                // Cool down briefly before retrying an unreachable neighbor
                 None => {
                     asked.remove(&mac);
+                    discover_cooldown.insert(mac, (inst, Instant::now() + DISCOVER_FAIL_COOLDOWN));
                 }
             }
         }
 
-        // Drop receivers that went silent
+        // Drop receivers and firmware peers that went silent
         let now = Instant::now();
         known.retain(|mac, _| {
             awdl.peers
@@ -232,8 +303,9 @@ fn run(
                 .and_then(|p| p.last_seen)
                 .is_some_and(|t| now.duration_since(t) < RECEIVER_TIMEOUT)
         });
+        let keep: HashSet<[u8; 6]> = known.keys().copied().collect();
+        awdl.prune_peers(RECEIVER_TIMEOUT, &keep);
         asked.retain(|mac| known.contains_key(mac) || awdl.peers.contains_key(mac));
-        awdl.peers.retain(|_, p| p.last_seen.is_some_and(|t| now.duration_since(t) < RECEIVER_TIMEOUT));
 
         let mut list: Vec<ReceiverInfo> = known
             .iter()
@@ -247,17 +319,35 @@ fn run(
 
         while let Ok(request) = requests.try_recv() {
             let target = known.iter().find(|(mac, _)| mac_str(mac) == request.id);
-            let Some((mac, k)) = target else {
+            let Some((&mac, k)) = target else {
                 let _ = request.reply.send(Err(anyhow!("receiver {} is gone", request.id)));
                 continue;
             };
-            match Receiver::new(&link_local(mac), awdl.ifindex, k.port) {
+            // Ensure the target receiver is pinned in the firmware peer table
+            if let Err(err) = awdl.add_peer(mac, true) {
+                warn!("peer {}: {err:#}", mac_str(&mac));
+            }
+            match Receiver::new(&link_local(&mac), awdl.ifindex, k.port) {
                 Ok(receiver) => {
+                    let target_name = k.name.clone();
+                    let target_id = request.id.clone();
+                    let dead_tx = dead_tx.clone();
                     std::thread::spawn(move || {
                         let SendRequest { sender, files, reply, progress, .. } = request;
+                        let count = files.len();
+                        info!("AirDrop sending {count} file(s) to {target_name} ({target_id})");
                         let r = receiver.send(&sender, files, ASK_TIMEOUT, &mut |p| {
                             let _ = progress.send(p);
                         });
+                        match &r {
+                            Ok(()) => info!("AirDrop sent to {target_name} ({target_id})"),
+                            Err(err) => {
+                                warn!("AirDrop send to {target_name} ({target_id}) failed: {err:#}");
+                                if is_receiver_gone(err) {
+                                    let _ = dead_tx.send(mac);
+                                }
+                            }
+                        }
                         let _ = reply.send(r);
                     });
                 }
@@ -323,6 +413,14 @@ fn random_mac() -> [u8; 6] {
     mac
 }
 
+fn is_receiver_gone(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut)
+        })
+    })
+}
+
 fn ifindex(name: &str) -> Result<u32> {
     let c = CString::new(name)?;
     // SAFETY: c is a valid NUL terminated string.
@@ -331,4 +429,21 @@ fn ifindex(name: &str) -> Result<u32> {
         bail!("no interface {name}");
     }
     Ok(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_connection_refused_and_timeout_as_receiver_gone() {
+        let refused = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+            .context("connect to [fe80::1%16]:8770");
+        assert!(is_receiver_gone(&refused));
+        let timed_out = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::TimedOut))
+            .context("connect to [fe80::1%16]:8770");
+        assert!(is_receiver_gone(&timed_out));
+        let declined = anyhow!("declined on the receiver");
+        assert!(!is_receiver_gone(&declined));
+    }
 }

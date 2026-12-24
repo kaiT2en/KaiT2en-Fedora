@@ -21,6 +21,9 @@ const MGMT_EV_CMD_STATUS: u16 = 0x0002;
 const MGMT_OP_READ_DEF_SYSTEM_CONFIG: u16 = 0x004b;
 const MGMT_OP_SET_DEF_SYSTEM_CONFIG: u16 = 0x004c;
 
+/// LE advertising min/max interval, in units of 0.625 ms (net/bluetooth/mgmt_config.c)
+const LE_ADV_MIN_INTERVAL: u16 = 0x000a;
+const LE_ADV_MAX_INTERVAL: u16 = 0x000b;
 /// LE scan interval and window for discovery, in units of 0.625 ms
 const LE_SCAN_INT_DISCOVERY: u16 = 0x0011;
 const LE_SCAN_WINDOW_DISCOVERY: u16 = 0x0012;
@@ -37,6 +40,13 @@ struct SockaddrHci {
 pub struct ScanTiming {
     pub interval: u16,
     pub window: u16,
+}
+
+/// LE advertising interval range in units of 0.625 ms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdvTiming {
+    pub min: u16,
+    pub max: u16,
 }
 
 struct Mgmt(OwnedFd);
@@ -155,13 +165,39 @@ pub fn set_discovery_scan(index: u16, timing: ScanTiming) -> Result<()> {
     Ok(())
 }
 
+/// The default LE advertising interval of adapter `index`.
+pub fn adv_timing(index: u16) -> Result<AdvTiming> {
+    let config = Mgmt::open()?.command(MGMT_OP_READ_DEF_SYSTEM_CONFIG, index, &[])?;
+    Ok(AdvTiming {
+        min: tlv_u16(&config, LE_ADV_MIN_INTERVAL).context("no LE adv min interval")?,
+        max: tlv_u16(&config, LE_ADV_MAX_INTERVAL).context("no LE adv max interval")?,
+    })
+}
+
+/// Sets the default LE advertising interval of adapter `index`.
+pub fn set_adv_timing(index: u16, timing: AdvTiming) -> Result<()> {
+    let mut params = Vec::new();
+    for (kind, value) in [(LE_ADV_MIN_INTERVAL, timing.min), (LE_ADV_MAX_INTERVAL, timing.max)] {
+        params.extend(kind.to_le_bytes());
+        params.push(2);
+        params.extend(value.to_le_bytes());
+    }
+    Mgmt::open()?.command(MGMT_OP_SET_DEF_SYSTEM_CONFIG, index, &params)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn reads_tlvs() {
-        let data = [0x11, 0x00, 0x02, 0x12, 0x00, 0x12, 0x00, 0x02, 0x12, 0x00];
+        let data = [
+            0x0a, 0x00, 0x02, 0x00, 0x08, 0x0b, 0x00, 0x02, 0x00, 0x08, 0x11, 0x00, 0x02, 0x12,
+            0x00, 0x12, 0x00, 0x02, 0x12, 0x00,
+        ];
+        assert_eq!(tlv_u16(&data, LE_ADV_MIN_INTERVAL), Some(0x0800));
+        assert_eq!(tlv_u16(&data, LE_ADV_MAX_INTERVAL), Some(0x0800));
         assert_eq!(tlv_u16(&data, LE_SCAN_INT_DISCOVERY), Some(0x12));
         assert_eq!(tlv_u16(&data, LE_SCAN_WINDOW_DISCOVERY), Some(0x12));
         assert_eq!(tlv_u16(&data, 0x0013), None);

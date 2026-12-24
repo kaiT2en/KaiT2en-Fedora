@@ -1,0 +1,152 @@
+From: Julian <46179911+JulAlx@users.noreply.github.com>
+Subject: [PATCH] wifi: brcmfmac: allow selecting AWDL 5 GHz channel (44 or 149)
+
+Regions outside ETSI/Europe (such as Australia, US, and Canada) run Apple
+AWDL 5 GHz social and data windows on channel 149 (80 MHz, center 155,
+chanspec 0xe09b) instead of channel 44 (80 MHz, center 42, chanspec 0xe22a).
+
+Add an optional u8 vendor attribute BRCMF_AWDL_ATTR_CHAN on AWDL_START
+accepting 44 (default, backwards compatible) or 149. When 149 is selected,
+replace the channel 44 80 MHz slots (0xe2, 0x2a) in slot_bss with channel
+149 80 MHz (0xe0, 0x9b) and pass 149 to awdl_osoc_chan.
+
+Signed-off-by: Julian <46179911+JulAlx@users.noreply.github.com>
+---
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.c
+index ac808b5..eb085cc 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.c
+@@ -69,6 +69,7 @@ static const u8 brcmf_awdl_bssid[ETH_ALEN] = {
+ #define BRCMF_AWDL_CONFIG_SETTLED	0x73
+ #define BRCMF_AWDL_PRESENCEMODE		4
+ #define BRCMF_AWDL_OSOC_CHAN		44
++#define BRCMF_AWDL_OSOC_CHAN_149	149
+ #define BRCMF_AWDL_AFTX_DELAY		msecs_to_jiffies(500)
+ #define BRCMF_AWDL_SETTLE_DELAY		msecs_to_jiffies(5000)
+ #define BRCMF_AWDL_TLV_MAX		2048
+@@ -126,6 +127,7 @@ static const u8 brcmf_awdl_election_tree[] = {
+  */
+ #define BRCMF_AWDL_SLOT_SDB		0x0c
+ #define BRCMF_AWDL_SLOT_SDB_OFF		9
++#define BRCMF_AWDL_SLOT_MASTER		0x1e
+ #define BRCMF_AWDL_SLOT_SLICE0		0x4c
+ #define BRCMF_AWDL_SLOT_SLICE1		0x78
+ #define BRCMF_AWDL_SLOTS		16
+@@ -614,10 +616,29 @@ static int brcmf_awdl_set_election(struct brcmf_awdl *awdl)
+ static int brcmf_awdl_set_slots(struct brcmf_pub *drvr)
+ {
+ 	u8 buf[sizeof(brcmf_awdl_slot_bss)];
+-	u8 *s0, *s1;
++	u8 *m, *s0, *s1;
+ 	int i;
+ 
+ 	memcpy(buf, brcmf_awdl_slot_bss, sizeof(buf));
++	if (drvr->awdl.osoc_chan == BRCMF_AWDL_OSOC_CHAN_149) {
++		/*
++		 * Replace channel 44 80 MHz (0xe2, 0x2a: primary 44, center 42)
++		 * with channel 149 80 MHz (0xe0, 0x9b: primary 149, center 155)
++		 * in both the master slot table and slice 0.
++		 */
++		for (i = 0; i < BRCMF_AWDL_SLOTS; i++) {
++			m = buf + BRCMF_AWDL_SLOT_MASTER + 2 * i;
++			if (m[0] == 0xe2 && m[1] == 0x2a) {
++				m[0] = 0xe0;
++				m[1] = 0x9b;
++			}
++			s0 = buf + BRCMF_AWDL_SLOT_SLICE0 + 2 * i;
++			if (s0[0] == 0xe2 && s0[1] == 0x2a) {
++				s0[0] = 0xe0;
++				s0[1] = 0x9b;
++			}
++		}
++	}
+ 	if (brcmf_feat_is_quirk_enabled(drvr->awdl.ifp,
+ 					BRCMF_FEAT_QUIRK_AWDL_NO_SDB)) {
+ 		buf[BRCMF_AWDL_SLOT_SDB] = BRCMF_AWDL_SLOT_SDB_OFF;
+@@ -722,7 +743,8 @@ static void brcmf_awdl_aftx_work(struct wiphy *wiphy, struct wiphy_work *work)
+ 	if (!awdl->ifp)
+ 		return;
+ 	brcmf_awdl_set_u32(awdl->ifp, "awdl_aftxmode", 0);
+-	brcmf_awdl_set_u32(awdl->ifp, "awdl_osoc_chan", BRCMF_AWDL_OSOC_CHAN);
++	brcmf_awdl_set_u32(awdl->ifp, "awdl_osoc_chan",
++			   awdl->osoc_chan ?: BRCMF_AWDL_OSOC_CHAN);
+ }
+ 
+ static void brcmf_awdl_settle_work(struct wiphy *wiphy,
+@@ -968,6 +990,7 @@ const struct nla_policy brcmf_awdl_vndr_policy[BRCMF_AWDL_ATTR_MAX + 1] = {
+ 				       .len = BRCMF_AWDL_PEER_IES_MAX },
+ 	[BRCMF_AWDL_ATTR_FRAME] = { .type = NLA_REJECT },
+ 	[BRCMF_AWDL_ATTR_ROLE] = { .type = NLA_REJECT },
++	[BRCMF_AWDL_ATTR_CHAN] = { .type = NLA_U8 },
+ };
+ 
+ /* The device of a vendor command and its parsed attributes */
+@@ -995,6 +1018,7 @@ int brcmf_awdl_vndr_start(struct wiphy *wiphy, struct wireless_dev *wdev,
+ 	struct nlattr *tb[BRCMF_AWDL_ATTR_MAX + 1];
+ 	struct brcmf_pub *drvr;
+ 	struct brcmf_awdl *awdl;
++	u8 chan = BRCMF_AWDL_OSOC_CHAN;
+ 	int err;
+ 
+ 	drvr = brcmf_awdl_vndr_parse(wiphy, data, len, tb);
+@@ -1006,6 +1030,12 @@ int brcmf_awdl_vndr_start(struct wiphy *wiphy, struct wireless_dev *wdev,
+ 		return -EINVAL;
+ 	if (!is_valid_ether_addr(nla_data(tb[BRCMF_AWDL_ATTR_ADDR])))
+ 		return -EINVAL;
++	if (tb[BRCMF_AWDL_ATTR_CHAN]) {
++		chan = nla_get_u8(tb[BRCMF_AWDL_ATTR_CHAN]);
++		if (chan != BRCMF_AWDL_OSOC_CHAN &&
++		    chan != BRCMF_AWDL_OSOC_CHAN_149)
++			return -EINVAL;
++	}
+ 	if (awdl->detached)
+ 		return -ENODEV;
+ 	if (awdl->ifp || awdl->op != BRCMF_AWDL_OP_NONE)
+@@ -1015,6 +1045,7 @@ int brcmf_awdl_vndr_start(struct wiphy *wiphy, struct wireless_dev *wdev,
+ 				      tb[BRCMF_AWDL_ATTR_OOB]);
+ 	if (err)
+ 		return err;
++	awdl->osoc_chan = chan;
+ 	ether_addr_copy(awdl->start_mac, nla_data(tb[BRCMF_AWDL_ATTR_ADDR]));
+ 	spin_lock(&awdl->lock);
+ 	awdl->op = BRCMF_AWDL_OP_START;
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.h
+index 879ff61..09e3eca 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/awdl.h
+@@ -50,6 +50,7 @@ enum brcmf_awdl_op {
+  * @op: operation of @ctrl_work, under @lock.
+  * @remove_work: removes the AWDL interface after the firmware removed it.
+  * @start_mac: MAC address for %BRCMF_AWDL_OP_START.
++ * @osoc_chan: 5 GHz social/data channel (44 or 149) for %BRCMF_AWDL_OP_START.
+  * @payload: awdl_payload with the TLVs of user space.
+  * @payload_len: length of @payload.
+  * @oob: awdl_oob_af_auto with the TLVs of user space.
+@@ -79,6 +80,7 @@ struct brcmf_awdl {
+ 	enum brcmf_awdl_op op;
+ 	struct work_struct remove_work;
+ 	u8 start_mac[ETH_ALEN];
++	u8 osoc_chan;
+ 	u8 *payload;
+ 	u32 payload_len;
+ 	u8 *oob;
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/vendor.h b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/vendor.h
+index 989232f..fb8f37b 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/vendor.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/vendor.h
+@@ -100,6 +100,7 @@ enum brcmf_vndr_evts {
+  * @BRCMF_AWDL_ATTR_FRAME: received action frame body.
+  * @BRCMF_AWDL_ATTR_ROLE: AWDL role of the firmware (u32), 0 slave, 1 master
+  *	not taking part in the election, 2 master.
++ * @BRCMF_AWDL_ATTR_CHAN: 5 GHz AWDL channel (u8), 44 (default) or 149.
+  * @__BRCMF_AWDL_ATTR_AFTER_LAST: internal use.
+  * @BRCMF_AWDL_ATTR_MAX: highest attribute.
+  */
+@@ -117,6 +118,7 @@ enum brcmf_awdl_attrs {
+ 	BRCMF_AWDL_ATTR_PEER_IES,
+ 	BRCMF_AWDL_ATTR_FRAME,
+ 	BRCMF_AWDL_ATTR_ROLE,
++	BRCMF_AWDL_ATTR_CHAN,
+ 
+ 	__BRCMF_AWDL_ATTR_AFTER_LAST,
+ 	BRCMF_AWDL_ATTR_MAX = __BRCMF_AWDL_ATTR_AFTER_LAST - 1

@@ -9,7 +9,8 @@
 //! BCM4364 of the MacBookPro15,1 also needs an ARPA TLV with the own host
 //! name.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,7 @@ const AWDL_AF_HDR: usize = 16;
 
 const TLV_SERVICE_RESPONSE: u8 = 0x02;
 const TLV_SERVICE_PARAMS: u8 = 0x06;
+const TLV_DATA_PATH_STATE: u8 = 0x0c;
 const TLV_ARPA: u8 = 0x10;
 const TLV_VERSION: u8 = 0x15;
 const TLV_HT_CAPS: u8 = 0x07;
@@ -40,11 +42,25 @@ const VHT_IE_ID: u8 = 0xbf;
 const TLV_ELECTION_V2: u8 = 0x18;
 
 /// How often and how long a master the firmware rejected is tried again.
-/// The firmware took up to about 8 s to take a new master.
+/// A directly-heard master is normally accepted within 1 s; failing for 1 s
+/// (4 retries) means the firmware cannot see it, so switch quickly to another
+/// candidate instead of stalling discovery.
 const SYNC_RETRY: Duration = Duration::from_millis(250);
-const SYNC_RETRY_FOR: Duration = Duration::from_secs(10);
+const SYNC_RETRY_FOR: Duration = Duration::from_secs(1);
+/// How long a master may stay silent before re-electing from live peers.
+const MASTER_TIMEOUT: Duration = Duration::from_secs(8);
+/// Cooldown before retrying a master that the firmware repeatedly rejected.
+const MASTER_REJECT_COOLDOWN: Duration = Duration::from_secs(20);
+/// Broadcom BCM4364 AWDL firmware peer table capacity (peer 9+ returns EBADE).
+pub const MAX_FW_PEERS: usize = 8;
+/// Minimum age advantage before an unpinned background peer may evict another
+/// unpinned peer, preventing slot thrashing in dense neighborhoods.
+const EVICT_HYSTERESIS: Duration = Duration::from_secs(5);
 /// The compressed name macOS uses for _airdrop._tcp.local in PTR records.
 const AIRDROP_PTR_NAME: [u8; 2] = [0xc0, 0x07];
+/// Uncompressed suffix for _airdrop._tcp (with compressed .local 0xc00c).
+const AIRDROP_UNCOMPRESSED_LOCAL: [u8; 16] =
+    *b"\x08_airdrop\x04_tcp\xc0\x0c";
 const DNS_PTR: u8 = 0x0c;
 const DNS_SRV: u8 = 0x21;
 const DNS_TXT: u8 = 0x10;
@@ -120,10 +136,27 @@ pub fn mac_str(mac: &[u8; 6]) -> String {
 /// What a peer announces in its election TLV.
 #[derive(Debug, Clone, Copy)]
 struct Election {
+    /// Root (top) master of the AWDL election tree.
     master: [u8; 6],
+    /// Direct 1-hop peer whose action frame carried this election.
+    sync_peer: [u8; 6],
     master_counter: u32,
     distance: u32,
     master_metric: u32,
+    last_seen: Instant,
+}
+
+impl Election {
+    /// True when the peer we directly hear is itself the root master.
+    fn is_direct(&self) -> bool {
+        self.master == self.sync_peer && self.distance == 0
+    }
+
+    /// Address to pass to the firmware's awdl_opmode: always a directly-heard
+    /// 1-hop neighbor (which equals `master` when `is_direct()`).
+    fn sync_addr(&self) -> [u8; 6] {
+        if self.is_direct() { self.master } else { self.sync_peer }
+    }
 }
 
 /// A peer seen in AWDL action frames.
@@ -133,10 +166,21 @@ pub struct Peer {
     pub host: Option<String>,
     /// AirDrop service instance and port, from its PTR and SRV records
     pub airdrop: Option<(String, u16)>,
+    airdrop_instance: Option<String>,
+    airdrop_port: Option<u16>,
     pub last_seen: Option<Instant>,
     /// HT and VHT capabilities elements for awdl_peer_op, built from its
     /// TLVs as macOS builds them
     pub ies: Vec<u8>,
+    election: Option<Election>,
+}
+
+/// Firmware peer table entry tracked in user space.
+#[derive(Debug, Clone)]
+struct PeerOp {
+    ies: Vec<u8>,
+    pinned: bool,
+    last_used: Instant,
 }
 
 /// The HT capabilities element from the value of an HT capabilities TLV:
@@ -169,17 +213,44 @@ pub struct Awdl {
     pub ifindex: u32,
     pub ifname: String,
     host: String,
+    /// Two-letter country code written into TLV_DATA_PATH_STATE (0x0c).
+    country: [u8; 2],
+    /// Selected 5 GHz AWDL channel (149 or 44) for TLV_DATA_PATH_STATE social map.
+    chan: u8,
     master: Option<Election>,
+    /// True once the firmware accepted awdl_opmode for the current master.
+    sync_ok: bool,
     pub peers: HashMap<[u8; 6], Peer>,
-    /// Peers added to the firmware, with the elements they were added with
-    peer_ops: HashMap<[u8; 6], Vec<u8>>,
-    /// The firmware rejected the master: when it was first and last tried
+    /// Peers currently installed in the firmware peer table (bounded by MAX_FW_PEERS).
+    peer_ops: HashMap<[u8; 6], PeerOp>,
+    /// The firmware rejected the master: when it was first and last tried.
     sync_pending: Option<(Instant, Instant)>,
+    /// Masters recently rejected by the firmware, skipped during cooldown.
+    rejected_masters: HashMap<[u8; 6], Instant>,
 }
 
 impl Awdl {
     /// Creates the AWDL interface and starts AWDL with the firmware.
-    pub fn up(nl: Nl80211, mac: [u8; 6], host: String) -> Result<Self> {
+    pub fn up(mut nl: Nl80211, mac: [u8; 6], host: String) -> Result<Self> {
+        let (country, chan) = match nl.reg_info() {
+            Ok(reg) => {
+                let code = if reg.alpha2[0].is_ascii_uppercase() && reg.alpha2[1].is_ascii_uppercase() {
+                    reg.alpha2
+                } else {
+                    *b"DE"
+                };
+                let ch = reg.awdl_chan();
+                info!(
+                    "AWDL region {}: using 5 GHz channel {ch}",
+                    std::str::from_utf8(&code).unwrap_or("DE")
+                );
+                (code, Some(ch))
+            }
+            Err(err) => {
+                debug!("nl80211 GET_REG failed ({err:#}), defaulting to DE / ch 44");
+                (*b"DE", None)
+            }
+        };
         let mut awdl = Awdl {
             service: None,
             nl,
@@ -187,13 +258,22 @@ impl Awdl {
             ifindex: 0,
             ifname: String::new(),
             host,
+            country,
+            chan: chan.unwrap_or(44),
             master: None,
+            sync_ok: false,
             peers: HashMap::new(),
             peer_ops: HashMap::new(),
             sync_pending: None,
+            rejected_masters: HashMap::new(),
         };
         let (payload, oob) = awdl.frames();
-        awdl.ifindex = awdl.nl.start(mac, &payload, &oob)?;
+        let (ifindex, effective_chan) = awdl.nl.start(mac, &payload, &oob, chan)?;
+        awdl.ifindex = ifindex;
+        if effective_chan != awdl.chan {
+            awdl.chan = effective_chan;
+            let _ = awdl.refresh();
+        }
         awdl.ifname = match ifname(awdl.ifindex) {
             Ok(name) => name,
             Err(err) => {
@@ -232,7 +312,7 @@ impl Awdl {
             if buf[i] == TLV_ELECTION_V2 && len >= 0x28 {
                 let v = i + 3;
                 buf[v..v + 6].copy_from_slice(&m.master);
-                buf[v + 6..v + 12].copy_from_slice(&m.master);
+                buf[v + 6..v + 12].copy_from_slice(&m.sync_peer);
                 buf[v + 12..v + 16].copy_from_slice(&m.master_counter.to_le_bytes());
                 buf[v + 16..v + 20].copy_from_slice(&(m.distance + 1).to_le_bytes());
                 buf[v + 20..v + 24].copy_from_slice(&m.master_metric.to_le_bytes());
@@ -242,9 +322,16 @@ impl Awdl {
         }
     }
 
+    /// Patches the country code and social channel bitmask in TLV 0x0c
+    /// (Data Path State) to match the active regulatory domain and 5 GHz channel.
+    fn patch_country_tlv(&self, buf: &mut [u8], tlv_off: usize) {
+        patch_data_path_tlv(buf, tlv_off, self.country, self.chan);
+    }
+
     fn payload(&self) -> Vec<u8> {
         let mut buf = insert_tlv(&self.template(PAYLOAD), 14, 0, &self.arpa_tlv());
         self.patch_election_tlv(&mut buf, 14);
+        self.patch_country_tlv(&mut buf, 14);
         if self.service.is_some() {
             // The empty service params TLV at offset 2 gets the value macOS sends
             buf = replace_tlv(&buf, 2, 0, TLV_SERVICE_PARAMS, &AIRDROP_SERVICE_PARAMS);
@@ -255,6 +342,7 @@ impl Awdl {
     fn oob_af_auto(&self) -> Vec<u8> {
         let mut buf = insert_tlv(&self.template(OOB_AF_AUTO), 46, 44, &self.arpa_tlv());
         self.patch_election_tlv(&mut buf, 46);
+        self.patch_country_tlv(&mut buf, 46);
         if let Some(service) = &self.service {
             // The empty service params TLV at the end is replaced by the
             // filled one and the PTR, SRV and TXT records
@@ -327,13 +415,15 @@ impl Awdl {
         let _ = Command::new("ip").args(["link", "set", &self.ifname, "up"]).status();
     }
 
-    /// Updates master and peers from a firmware event.
-    pub fn handle_event(&mut self, ev: &Event) -> Result<()> {
+    /// Updates master and peers from a firmware event. When `busy` is true
+    /// (an AirDrop transfer is active), an already-synced master is kept
+    /// untouched so the transfer is never interrupted.
+    pub fn handle_event(&mut self, ev: &Event, busy: bool) -> Result<()> {
         match ev {
             Event::Role(role) => debug!("AWDL role {role}"),
             Event::Frame { addr, body } => {
                 if body.len() > AWDL_AF_HDR && body.starts_with(&AWDL_AF) {
-                    self.handle_frame(*addr, body)?;
+                    self.handle_frame(*addr, body, busy)?;
                 }
             }
             _ => {}
@@ -341,13 +431,14 @@ impl Awdl {
         Ok(())
     }
 
-    fn handle_frame(&mut self, addr: [u8; 6], body: &[u8]) -> Result<()> {
+    fn handle_frame(&mut self, addr: [u8; 6], body: &[u8], busy: bool) -> Result<()> {
         let mut election = None;
         let mut host = None;
         let mut airdrop = None;
         let mut instance = None;
         let mut ht = None;
         let mut vht = None;
+        let now = Instant::now();
         for (kind, value) in tlvs(&body[AWDL_AF_HDR..]) {
             match kind {
                 TLV_HT_CAPS => ht = ht_ie(value),
@@ -355,9 +446,11 @@ impl Awdl {
                 TLV_ELECTION_V2 if value.len() >= 24 => {
                     election = Some(Election {
                         master: value[0..6].try_into().unwrap(),
+                        sync_peer: addr,
                         master_counter: u32::from_le_bytes(value[12..16].try_into().unwrap()),
                         distance: u32::from_le_bytes(value[16..20].try_into().unwrap()),
                         master_metric: u32::from_le_bytes(value[20..24].try_into().unwrap()),
+                        last_seen: now,
                     });
                 }
                 TLV_ARPA if value.len() > 2 => {
@@ -368,17 +461,20 @@ impl Awdl {
                 }
                 TLV_SERVICE_RESPONSE => {
                     if let Some((name, kind, data)) = service_record(value) {
-                        if kind == DNS_PTR && name == AIRDROP_PTR_NAME {
+                        if kind == DNS_PTR && is_airdrop_service_name(name) {
                             if let Some(label) = first_label(data) {
                                 instance = Some(label);
                             }
                         } else if kind == DNS_SRV
-                            && name.ends_with(&AIRDROP_PTR_NAME)
+                            && ends_with_airdrop_service_name(name)
                             && data.len() >= 6
                         {
                             // Only the SRV of an AirDrop instance, a Mac
                             // announces other services the same way
                             airdrop = Some(u16::from_be_bytes([data[4], data[5]]));
+                            if instance.is_none() {
+                                instance = first_label(name);
+                            }
                         }
                     }
                 }
@@ -388,7 +484,6 @@ impl Awdl {
         if addr == [0; 6] || addr == self.mac {
             return Ok(());
         }
-        let now = Instant::now();
         let new = !self.peers.contains_key(&addr);
         let peer = self.peers.entry(addr).or_insert_with(|| Peer { mac: addr, ..Default::default() });
         peer.last_seen = Some(now);
@@ -403,99 +498,343 @@ impl Awdl {
         if host.is_some() {
             peer.host = host;
         }
-        if let (Some(instance), Some(port)) = (instance, airdrop) {
-            if peer.airdrop.as_ref().map(|a| &a.0) != Some(&instance) {
-                info!("AirDrop service {instance} on {} port {port}", mac_str(&addr));
-            }
-            peer.airdrop = Some((instance, port));
+        if let Some(inst) = instance {
+            peer.airdrop_instance = Some(inst);
         }
-        // A peer added before its capabilities were known gets them now
+        if let Some(port) = airdrop {
+            peer.airdrop_port = Some(port);
+        }
+        if let (Some(inst), Some(port)) = (&peer.airdrop_instance, peer.airdrop_port) {
+            if peer.airdrop.as_ref().map(|a| a.0.as_str()) != Some(inst.as_str())
+                || peer.airdrop.as_ref().map(|a| a.1) != Some(port)
+            {
+                info!("AirDrop service {inst} on {} port {port}", mac_str(&addr));
+            }
+            peer.airdrop = Some((inst.clone(), port));
+        }
+        if let Some(e) = election {
+            peer.election = Some(e);
+        }
+        // A peer added before its capabilities were known gets them now.
+        // Do not abort frame handling on failure so election still runs.
         if ies_changed && self.peer_ops.contains_key(&addr) {
-            self.update_peer(addr)?;
+            if let Err(err) = self.update_peer(addr) {
+                debug!("peer {} IE update failed: {err:#}", mac_str(&addr));
+                if is_ebade(&err) {
+                    self.peer_ops.remove(&addr);
+                }
+            }
         }
         if new {
             info!("AWDL peer {}", mac_str(&addr));
         }
         if let Some(e) = election {
-            self.follow(e)?;
+            self.follow(e, busy)?;
         }
         Ok(())
     }
 
+    fn is_rejected(&self, sync_addr: &[u8; 6], now: Instant) -> bool {
+        self.rejected_masters
+            .get(sync_addr)
+            .is_some_and(|t| now.duration_since(*t) < MASTER_REJECT_COOLDOWN)
+    }
+
     /// Makes the firmware a slave of the current master. The firmware rejects
-    /// a master it does not know yet for a few seconds, retry_sync() tries
-    /// again until it takes it.
+    /// a master it does not know yet; retry_sync() tries again briefly and
+    /// switches to another candidate if it stays rejected.
     fn sync(&mut self) {
         let Some(e) = self.master else { return };
+        let sync_addr = e.sync_addr();
         match self.nl.set_sync(Some(Master {
-            addr: e.master,
+            addr: sync_addr,
             metric: e.master_metric,
-            distance: (e.distance + 1) as u8,
+            distance: (e.distance + 1).min(u8::MAX as u32) as u8,
         })) {
             Ok(()) => {
+                self.sync_ok = true;
+                self.rejected_masters.remove(&sync_addr);
                 if self.sync_pending.take().is_some() {
-                    debug!("AWDL synchronized to {}", mac_str(&e.master));
+                    info!("AWDL synchronized to {}", mac_str(&sync_addr));
                 }
             }
             Err(err) => {
+                self.sync_ok = false;
+                let now = Instant::now();
                 let first = match self.sync_pending {
                     Some((first, _)) => first,
                     None => {
-                        debug!("AWDL sync to {}: {err:#}, trying again", mac_str(&e.master));
-                        Instant::now()
+                        debug!("AWDL sync to {}: {err:#}, trying again", mac_str(&sync_addr));
+                        now
                     }
                 };
-                if first.elapsed() >= SYNC_RETRY_FOR {
-                    // The refresh of the frames sends the master again
-                    debug!("AWDL sync to {}: still rejected, left to the refresh", mac_str(&e.master));
+                if now.duration_since(first) >= SYNC_RETRY_FOR {
+                    warn!(
+                        "AWDL sync to {} rejected after {} s, cooling down and re-electing",
+                        mac_str(&sync_addr),
+                        SYNC_RETRY_FOR.as_secs()
+                    );
+                    self.rejected_masters.insert(sync_addr, now);
+                    self.master = None;
                     self.sync_pending = None;
+                    if let Err(err) = self.elect_master() {
+                        debug!("AWDL re-election: {err:#}");
+                    }
                 } else {
-                    self.sync_pending = Some((first, Instant::now()));
+                    self.sync_pending = Some((first, now));
                 }
             }
         }
     }
 
-    /// Tries a rejected master again every SYNC_RETRY, for SYNC_RETRY_FOR
-    /// at most.
+    /// Tries a rejected master again every SYNC_RETRY, expires silent masters,
+    /// and re-elects if the current master disappears.
     pub fn retry_sync(&mut self) {
+        let now = Instant::now();
+        self.rejected_masters.retain(|_, t| now.duration_since(*t) < MASTER_REJECT_COOLDOWN);
+        if let Some(m) = self.master {
+            if now.duration_since(m.last_seen) >= MASTER_TIMEOUT {
+                info!("AWDL master {} timed out, re-electing", mac_str(&m.sync_addr()));
+                self.master = None;
+                self.sync_ok = false;
+                self.sync_pending = None;
+                let _ = self.elect_master();
+                return;
+            }
+        }
         if self.sync_pending.is_some_and(|(_, last)| last.elapsed() >= SYNC_RETRY) {
             self.sync();
         }
     }
 
-    /// Follows the master with the highest metric any peer announces.
-    fn follow(&mut self, e: Election) -> Result<()> {
-        if e.master == self.mac {
+    /// Picks the best currently-alive, non-rejected master from `self.peers`,
+    /// or reverts the firmware to self-master if none is reachable.
+    fn elect_master(&mut self) -> Result<()> {
+        let now = Instant::now();
+        let best = self
+            .peers
+            .values()
+            .filter_map(|p| p.election)
+            .filter(|e| {
+                e.master != [0; 6]
+                    && e.master != self.mac
+                    && e.sync_addr() != self.mac
+                    && now.duration_since(e.last_seen) < MASTER_TIMEOUT
+                    && !self.is_rejected(&e.sync_addr(), now)
+            })
+            .max_by(|a, b| election_rank(a).cmp(&election_rank(b)));
+        match best {
+            Some(e) => {
+                info!(
+                    "following AWDL master {} (via {}, {}) metric {:#x}",
+                    mac_str(&e.master),
+                    mac_str(&e.sync_addr()),
+                    if e.is_direct() { "direct" } else { "relay" },
+                    e.master_metric
+                );
+                self.master = Some(e);
+                self.sync_ok = false;
+                self.sync_pending = None;
+                self.refresh()?;
+                self.sync();
+            }
+            None => {
+                self.master = None;
+                self.sync_ok = false;
+                self.sync_pending = None;
+                self.refresh()?;
+                let _ = self.nl.set_sync(None);
+            }
+        }
+        Ok(())
+    }
+
+    /// Follows the best reachable master peers announce, preferring direct
+    /// 1-hop masters that our firmware can actually synchronize to.
+    /// Never abandons a working synced master for a candidate the firmware
+    /// rejects, and never switches masters while an AirDrop transfer is active.
+    fn follow(&mut self, e: Election, busy: bool) -> Result<()> {
+        let now = e.last_seen;
+        if e.master == [0; 6] || e.master == self.mac || e.sync_addr() == self.mac {
+            return Ok(());
+        }
+        if self.is_rejected(&e.sync_addr(), now) {
+            return Ok(());
+        }
+        let same = self.master.is_some_and(|m| m.sync_addr() == e.sync_addr() && m.master == e.master);
+        if same {
+            // Keep the counter and last_seen of the current master up to date
+            self.master = Some(e);
+            return Ok(());
+        }
+        // Keep a working sync steady while an AirDrop transfer is in flight
+        if busy && self.sync_ok {
             return Ok(());
         }
         let better = match self.master {
             None => true,
             Some(m) => {
-                m.master != e.master
-                    && (e.master_metric > m.master_metric
-                        || (e.master_metric == m.master_metric && e.master > m.master))
+                if !self.sync_ok && e.is_direct() && !m.is_direct() {
+                    true
+                } else {
+                    election_rank(&e) > election_rank(&m)
+                }
             }
         };
-        let same = self.master.map(|m| m.master == e.master) == Some(true);
-        if better {
-            info!("following AWDL master {} metric {:#x}", mac_str(&e.master), e.master_metric);
-            self.master = Some(e);
-            self.sync_pending = None;
-            self.sync();
-            self.refresh()?;
-        } else if same {
-            // Keep the counter of the current master up to date
-            self.master = Some(e);
+        if !better {
+            return Ok(());
         }
+        // If we already have a working synced master, probe the new candidate
+        // once and immediately roll back if the firmware rejects it instead of
+        // breaking sync and triggering a -52 storm.
+        if self.sync_ok {
+            if let Some(prev) = self.master {
+                let cand_addr = e.sync_addr();
+                match self.nl.set_sync(Some(Master {
+                    addr: cand_addr,
+                    metric: e.master_metric,
+                    distance: (e.distance + 1).min(u8::MAX as u32) as u8,
+                })) {
+                    Ok(()) => {
+                        info!(
+                            "switched AWDL master to {} (via {}, {}) metric {:#x}",
+                            mac_str(&e.master),
+                            mac_str(&cand_addr),
+                            if e.is_direct() { "direct" } else { "relay" },
+                            e.master_metric
+                        );
+                        self.master = Some(e);
+                        self.sync_ok = true;
+                        self.sync_pending = None;
+                        self.rejected_masters.remove(&cand_addr);
+                        self.refresh()?;
+                    }
+                    Err(err) => {
+                        debug!(
+                            "keeping synced AWDL master {}, candidate {} rejected ({err:#})",
+                            mac_str(&prev.sync_addr()),
+                            mac_str(&cand_addr)
+                        );
+                        self.rejected_masters.insert(cand_addr, now);
+                        // Restore previous working master in firmware
+                        if self
+                            .nl
+                            .set_sync(Some(Master {
+                                addr: prev.sync_addr(),
+                                metric: prev.master_metric,
+                                distance: (prev.distance + 1).min(u8::MAX as u32) as u8,
+                            }))
+                            .is_err()
+                        {
+                            self.sync_ok = false;
+                        }
+                    }
+                }
+                return Ok(());
+            }
+        }
+        info!(
+            "following AWDL master {} (via {}, {}) metric {:#x}",
+            mac_str(&e.master),
+            mac_str(&e.sync_addr()),
+            if e.is_direct() { "direct" } else { "relay" },
+            e.master_metric
+        );
+        self.master = Some(e);
+        self.sync_ok = false;
+        self.sync_pending = None;
+        self.refresh()?;
+        self.sync();
         Ok(())
     }
 
-    /// Makes a peer reachable for unicast: neighbour entry for its link
-    /// local address and the firmware peer entry.
-    pub fn add_peer(&mut self, mac: [u8; 6]) -> Result<()> {
-        if self.peer_ops.contains_key(&mac) {
-            return Ok(());
+    fn current_sync_addr(&self) -> Option<[u8; 6]> {
+        self.master.map(|m| m.sync_addr())
+    }
+
+    /// Evicts one lower-priority / oldest peer from the firmware peer table to
+    /// make room for `incoming`. Returns true if a slot was freed.
+    fn evict_one(&mut self, incoming: [u8; 6], incoming_pinned: bool) -> bool {
+        let master = self.current_sync_addr();
+        let victim = pick_eviction_victim(&self.peer_ops, &self.peers, incoming, incoming_pinned, master);
+        if let Some(mac) = victim {
+            debug!("evicting AWDL firmware peer {} to make room for {}", mac_str(&mac), mac_str(&incoming));
+            self.remove_peer(mac);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes `mac` from the firmware peer table and neighbor cache.
+    pub fn remove_peer(&mut self, mac: [u8; 6]) {
+        if self.peer_ops.remove(&mac).is_some() {
+            let _ = self.nl.peer_del(mac);
+            let ll = link_local(&mac);
+            let _ = Command::new("ip").args(["-6", "neigh", "del", &ll, "dev", &self.ifname]).output();
+        }
+    }
+
+    /// Clears a peer's cached AirDrop service record (e.g. after the receiver
+    /// closes port 8770 or browsing has been idle) so it is only re-discovered
+    /// once it advertises `_airdrop._tcp` again.
+    pub fn clear_airdrop(&mut self, mac: &[u8; 6]) {
+        if let Some(peer) = self.peers.get_mut(mac) {
+            peer.airdrop = None;
+            peer.airdrop_instance = None;
+            peer.airdrop_port = None;
+        }
+    }
+
+    /// Drops peers silent for `timeout` (except those in `keep`) and frees
+    /// their firmware peer slots so the 8-peer BCM4364 table never leaks.
+    pub fn prune_peers(&mut self, timeout: Duration, keep: &HashSet<[u8; 6]>) {
+        let now = Instant::now();
+        let expired: Vec<[u8; 6]> = self
+            .peers
+            .iter()
+            .filter(|(mac, p)| {
+                !keep.contains(*mac) && !p.last_seen.is_some_and(|t| now.duration_since(t) < timeout)
+            })
+            .map(|(mac, _)| *mac)
+            .collect();
+        for mac in expired {
+            self.peers.remove(&mac);
+            self.remove_peer(mac);
+        }
+        let orphaned: Vec<[u8; 6]> = self
+            .peer_ops
+            .keys()
+            .copied()
+            .filter(|mac| !self.peers.contains_key(mac) && !keep.contains(mac))
+            .collect();
+        for mac in orphaned {
+            self.remove_peer(mac);
+        }
+    }
+
+    /// Makes a peer reachable for unicast: firmware peer entry and neighbour
+    /// entry for its link local address. `pinned` peers (active AirDrop
+    /// receivers/transfers) can evict background peers when the 8-slot
+    /// firmware table is full. Returns Ok(true) if installed in firmware,
+    /// Ok(false) if deferred because all slots hold higher-priority peers.
+    pub fn add_peer(&mut self, mac: [u8; 6], pinned: bool) -> Result<bool> {
+        let now = Instant::now();
+        if let Some(op) = self.peer_ops.get_mut(&mac) {
+            op.pinned |= pinned;
+            op.last_used = now;
+            return Ok(true);
+        }
+        if self.peer_ops.len() >= MAX_FW_PEERS && !self.evict_one(mac, pinned) {
+            return Ok(false);
+        }
+        let ies = self.peers.get(&mac).map(|p| p.ies.clone()).unwrap_or_default();
+        if let Err(err) = self.nl.peer_add(mac, &ies) {
+            if is_ebade(&err) && self.evict_one(mac, pinned) {
+                self.nl.peer_add(mac, &ies)?;
+            } else {
+                return Err(err);
+            }
         }
         let ll = link_local(&mac);
         let status = Command::new("ip")
@@ -504,18 +843,21 @@ impl Awdl {
         if !status.success() {
             warn!("neighbour entry for {ll} failed");
         }
-        self.peer_ops.insert(mac, Vec::new());
-        self.update_peer(mac)
+        self.peer_ops.insert(mac, PeerOp { ies, pinned, last_used: now });
+        Ok(true)
     }
 
-    /// Sends the peer with its current capabilities elements to the firmware.
+    /// Updates an already-installed firmware peer with its latest capabilities.
     fn update_peer(&mut self, mac: [u8; 6]) -> Result<()> {
         let ies = self.peers.get(&mac).map(|p| p.ies.clone()).unwrap_or_default();
         if !ies.is_empty() {
             debug!("peer {} with HT/VHT capabilities, {} bytes", mac_str(&mac), ies.len());
         }
         self.nl.peer_add(mac, &ies)?;
-        self.peer_ops.insert(mac, ies);
+        if let Some(op) = self.peer_ops.get_mut(&mac) {
+            op.ies = ies;
+            op.last_used = Instant::now();
+        }
         Ok(())
     }
 
@@ -528,6 +870,93 @@ impl Awdl {
             warn!("AWDL interface down: {err:#}");
         }
     }
+}
+
+/// Replaces the 2-byte country code (bytes 2..4) and social-channel bitmask
+/// (byte 5: bit 0 = ch 6, bit 1 = ch 44, bit 2 = ch 149) in TLV 0x0c.
+fn patch_data_path_tlv(buf: &mut [u8], tlv_off: usize, country: [u8; 2], chan: u8) {
+    let mut i = tlv_off;
+    while i + 3 <= buf.len() {
+        let len = u16::from_le_bytes([buf[i + 1], buf[i + 2]]) as usize;
+        if buf[i] == TLV_DATA_PATH_STATE && len >= 6 && i + 3 + len <= buf.len() {
+            buf[i + 5] = country[0];
+            buf[i + 6] = country[1];
+            if chan == 149 {
+                buf[i + 8] |= 0x04;
+            }
+            return;
+        }
+        i += 3 + len;
+    }
+}
+
+/// Ordering for AWDL master candidates: strongly prefer directly-heard masters
+/// (`distance == 0`, `master == sync_peer`) so Broadcom firmware accepts
+/// `awdl_opmode`, then compare standard AWDL election metric and MAC.
+fn election_rank(e: &Election) -> (bool, u32, [u8; 6]) {
+    (e.is_direct(), e.master_metric, e.master)
+}
+
+/// Returns true if an anyhow error chain wraps Linux EBADE (errno 52), which
+/// Broadcom firmware returns when the AWDL peer table is full.
+fn is_ebade(err: &anyhow::Error) -> bool {
+    err.chain()
+        .find_map(|c| c.downcast_ref::<io::Error>())
+        .and_then(io::Error::raw_os_error)
+        == Some(libc::EBADE)
+}
+
+/// Chooses the lowest-priority, oldest peer to evict from the firmware table.
+/// For unpinned incoming peers, only evicts a background peer that is older
+/// than the incoming peer by at least EVICT_HYSTERESIS, preventing slot
+/// thrashing when more than MAX_FW_PEERS devices are in range.
+fn pick_eviction_victim(
+    peer_ops: &HashMap<[u8; 6], PeerOp>,
+    peers: &HashMap<[u8; 6], Peer>,
+    incoming: [u8; 6],
+    incoming_pinned: bool,
+    master: Option<[u8; 6]>,
+) -> Option<[u8; 6]> {
+    let activity = |mac: &[u8; 6], op: &PeerOp| {
+        peers.get(mac).and_then(|p| p.last_seen).unwrap_or(op.last_used)
+    };
+    let is_airdrop = |mac: &[u8; 6]| peers.get(mac).is_some_and(|p| p.airdrop.is_some());
+    let incoming_seen = peers.get(&incoming).and_then(|p| p.last_seen);
+
+    // Pass 1: unpinned, non-AirDrop, non-master peers (oldest first).
+    let background = peer_ops
+        .iter()
+        .filter(|(mac, op)| {
+            **mac != incoming && Some(**mac) != master && !op.pinned && !is_airdrop(mac)
+        })
+        .min_by_key(|(mac, op)| activity(mac, op))
+        .and_then(|(mac, op)| {
+            if incoming_pinned {
+                return Some(*mac);
+            }
+            let victim_seen = activity(mac, op);
+            let newer_enough = incoming_seen
+                .is_some_and(|inc| inc.saturating_duration_since(victim_seen) >= EVICT_HYSTERESIS);
+            newer_enough.then_some(*mac)
+        });
+    if background.is_some() || !incoming_pinned {
+        return background;
+    }
+
+    // Pass 2 (only for pinned AirDrop peers): any non-master peer (oldest first).
+    peer_ops
+        .iter()
+        .filter(|(mac, _)| **mac != incoming && Some(**mac) != master)
+        .min_by_key(|(mac, op)| (op.pinned, activity(mac, op)))
+        .map(|(mac, _)| *mac)
+}
+
+fn is_airdrop_service_name(name: &[u8]) -> bool {
+    name == AIRDROP_PTR_NAME || name == AIRDROP_UNCOMPRESSED_LOCAL
+}
+
+fn ends_with_airdrop_service_name(name: &[u8]) -> bool {
+    name.ends_with(&AIRDROP_PTR_NAME) || name.ends_with(&AIRDROP_UNCOMPRESSED_LOCAL)
 }
 
 /// The AWDL action frame body inside the data of an event.
@@ -692,5 +1121,106 @@ mod peer_ie_tests {
         assert_eq!(ht[..9], hex("2d1a6f001fffff0000")[..]);
         assert!(ht[9..].iter().all(|&b| b == 0));
         assert_eq!(vht.expect("VHT TLV in the payload"), hex("bf0c32008003faff0000faff0000"));
+    }
+
+    #[test]
+    fn direct_master_outranks_higher_metric_relay() {
+        let now = Instant::now();
+        let relay = Election {
+            master: [0x7a, 0xf8, 0xba, 0x2d, 0x98, 0xa3],
+            sync_peer: [0x52, 0x25, 0xe4, 0x47, 0xa0, 0xc1],
+            master_counter: 1,
+            distance: 1,
+            master_metric: 0x21a,
+            last_seen: now,
+        };
+        let direct = Election {
+            master: [0x6e, 0x2a, 0x7b, 0x0f, 0x10, 0x59],
+            sync_peer: [0x6e, 0x2a, 0x7b, 0x0f, 0x10, 0x59],
+            master_counter: 1,
+            distance: 0,
+            master_metric: 0x20c,
+            last_seen: now,
+        };
+        assert!(!relay.is_direct());
+        assert_eq!(relay.sync_addr(), relay.sync_peer);
+        assert!(direct.is_direct());
+        assert_eq!(direct.sync_addr(), direct.master);
+        assert!(election_rank(&direct) > election_rank(&relay));
+    }
+
+    #[test]
+    fn eviction_prefers_oldest_background_peer_and_protects_pinned_and_master() {
+        let now = Instant::now();
+        let old = now - Duration::from_secs(20);
+        let mid = now - Duration::from_secs(10);
+        let m_master = [0x01; 6];
+        let m_pinned = [0x02; 6];
+        let m_bg_old = [0x03; 6];
+        let m_bg_new = [0x04; 6];
+        let m_incoming = [0x05; 6];
+
+        let mut peer_ops = HashMap::new();
+        peer_ops.insert(m_master, PeerOp { ies: vec![], pinned: false, last_used: old });
+        peer_ops.insert(m_pinned, PeerOp { ies: vec![], pinned: true, last_used: old });
+        peer_ops.insert(m_bg_old, PeerOp { ies: vec![], pinned: false, last_used: old });
+        peer_ops.insert(m_bg_new, PeerOp { ies: vec![], pinned: false, last_used: mid });
+
+        let mut peers = HashMap::new();
+        peers.insert(m_bg_old, Peer { mac: m_bg_old, last_seen: Some(old), ..Default::default() });
+        peers.insert(m_bg_new, Peer { mac: m_bg_new, last_seen: Some(mid), ..Default::default() });
+        peers.insert(m_incoming, Peer { mac: m_incoming, last_seen: Some(now), ..Default::default() });
+
+        // Fresh background peer evicts strictly older background peer, never master or pinned
+        assert_eq!(
+            pick_eviction_victim(&peer_ops, &peers, m_incoming, false, Some(m_master)),
+            Some(m_bg_old)
+        );
+
+        // An older background peer must NOT evict newer installed peers (prevents slot thrashing)
+        let m_older_incoming = [0x06; 6];
+        peers.insert(
+            m_older_incoming,
+            Peer { mac: m_older_incoming, last_seen: Some(old - Duration::from_secs(1)), ..Default::default() },
+        );
+        assert_eq!(
+            pick_eviction_victim(&peer_ops, &peers, m_older_incoming, false, Some(m_master)),
+            None
+        );
+
+        // If only master and pinned remain, unpinned background peer gets None
+        peer_ops.remove(&m_bg_old);
+        peer_ops.remove(&m_bg_new);
+        assert_eq!(
+            pick_eviction_victim(&peer_ops, &peers, m_incoming, false, Some(m_master)),
+            None
+        );
+        // Pinned incoming AirDrop peer can evict oldest non-master peer
+        assert_eq!(
+            pick_eviction_victim(&peer_ops, &peers, m_incoming, true, Some(m_master)),
+            Some(m_pinned)
+        );
+    }
+
+    #[test]
+    fn detects_ebade_in_anyhow_chain() {
+        let err: anyhow::Error = io::Error::from_raw_os_error(libc::EBADE).into();
+        let wrapped = err.context("AWDL peer add");
+        assert!(is_ebade(&wrapped));
+        let other: anyhow::Error = io::Error::from_raw_os_error(libc::ENOENT).into();
+        assert!(!is_ebade(&other));
+    }
+
+    #[test]
+    fn patches_country_code_in_data_path_tlv() {
+        let mut p_au = hex(PAYLOAD);
+        assert!(p_au.windows(4).any(|w| w == [b'D', b'E', 0x00, 0x03]));
+        patch_data_path_tlv(&mut p_au, 14, *b"AU", 149);
+        assert!(p_au.windows(4).any(|w| w == [b'A', b'U', 0x00, 0x07]));
+        assert!(!p_au.windows(2).any(|w| w == b"DE"));
+
+        let mut p_de = hex(PAYLOAD);
+        patch_data_path_tlv(&mut p_de, 14, *b"DE", 44);
+        assert!(p_de.windows(4).any(|w| w == [b'D', b'E', 0x00, 0x03]));
     }
 }
