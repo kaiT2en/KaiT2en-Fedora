@@ -219,6 +219,13 @@ impl Ui {
     }
 
     fn send(&self, name: &str, via: Via) {
+        // For AirDrop, keep the existing browse task (and its Quick Share BLE
+        // advertising pause) alive until the send task registers its own pause
+        // and browse call so neither Bluetooth advertising nor t2-drop bounces.
+        let prev_browse = match &via {
+            Via::AirDrop(_) => self.airdrop.borrow_mut().take(),
+            Via::QuickShare(_) => None,
+        };
         self.stop_looking();
         self.list.set_sensitive(false);
         self.status.set_description(None);
@@ -243,13 +250,15 @@ impl Ui {
                 });
                 let progress_tx = tx.clone();
                 runtime().spawn(async move {
+                    // Keep Quick Share BLE advertisements paused while sending over AirDrop
+                    let _pause = t2_airshare::bluetooth::pause_receiver_advertising().await;
                     let report = move |p| {
                         let _ = progress_tx.try_send(match p {
                             airdrop::SendState::Accepted => Event::Sent(0, 1),
                             airdrop::SendState::Sent(sent, total) => Event::Sent(sent, total),
                         });
                     };
-                    let result = airdrop::send(&id, &files, &local_name(), report)
+                    let result = airdrop::send(&id, &files, &local_name(), prev_browse, report)
                         .await
                         .map(|()| SendOutcome::Sent)
                         .map_err(|err| format!("{err:#}"));

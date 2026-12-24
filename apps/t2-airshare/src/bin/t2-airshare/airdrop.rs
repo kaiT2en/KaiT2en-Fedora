@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use zbus::proxy;
 use zbus::zvariant::OwnedFd;
@@ -18,6 +18,9 @@ trait Sender1 {
     fn browse(&self) -> zbus::Result<()>;
     fn receivers(&self) -> zbus::Result<Vec<(String, String)>>;
     fn send(&self, id: &str, names: Vec<String>, fds: Vec<OwnedFd>, sender_name: &str) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    fn receivers_changed(&self, receivers: Vec<(String, String)>) -> zbus::Result<()>;
 
     #[zbus(signal)]
     fn send_progress(&self, id: String, accepted: bool, sent: u64, total: u64) -> zbus::Result<()>;
@@ -96,16 +99,27 @@ async fn browse_once(
     report: &mut impl FnMut(Update) -> bool,
 ) -> Result<()> {
     let sender = Sender1Proxy::new(connection).await?;
+    let mut changed = sender.receive_receivers_changed().await?;
     sender.browse().await?;
+    let mut poll = tokio::time::interval(Duration::from_secs(2));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        let list: HashMap<String, String> = sender.receivers().await?.into_iter().collect();
+        let list: HashMap<String, String> = tokio::select! {
+            _ = poll.tick() => sender.receivers().await?.into_iter().collect(),
+            sig = changed.next() => match sig {
+                Some(sig) => match sig.args() {
+                    Ok(args) => args.receivers().iter().cloned().collect(),
+                    Err(_) => continue,
+                },
+                None => bail!("t2-drop signal stream closed"),
+            },
+        };
         if &list != known {
             *known = list;
             if !report(Update::Receivers(known.clone())) {
                 return Ok(());
             }
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
@@ -117,14 +131,35 @@ pub enum SendState {
     Sent(u64, u64),
 }
 
+/// Aborts a previous browse task once dropped or explicitly released.
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn abort_now(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.abort_now();
+    }
+}
+
 /// Sends `files` to the receiver `id` and returns once it has them.
 /// `progress` hears when the receiver accepted and how much went out.
+/// If `prev_browse` is provided, it is aborted only after this caller
+/// registers its own `browse()` so t2-drop never bounces its beacon.
 pub async fn send(
     id: &str,
     files: &[PathBuf],
     sender_name: &str,
+    prev_browse: Option<tokio::task::JoinHandle<()>>,
     mut progress: impl FnMut(SendState),
 ) -> Result<()> {
+    let mut prev_browse = AbortOnDrop(prev_browse);
     let mut names = Vec::new();
     let mut fds = Vec::new();
     for path in files {
@@ -141,6 +176,7 @@ pub async fn send(
     let sender = Sender1Proxy::new(&connection).await?;
     // The service only sends while someone browses, this caller included.
     sender.browse().await?;
+    prev_browse.abort_now();
     let mut updates = sender.receive_send_progress().await?;
     let call = sender.send(id, names, fds, sender_name);
     tokio::pin!(call);
