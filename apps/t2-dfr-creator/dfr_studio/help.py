@@ -25,6 +25,9 @@ DE = [
 "6. Unten: Touch Bar neu starten → fertig"),
 ("Bild → SVG",
 "Am besten eignen sich kontrastreiche Motive, z. B. schwarz auf weiß.\n\n"
+"Bild laden: Öffnen…, aus dem Dateimanager ins Fenster ziehen oder mit Strg+V einfügen.\n\n"
+"Mehrere Bilder auf einmal: Zielordner wählen, jedes Bild wird mit den aktuellen "
+"Einstellungen ein eigenes SVG. Vorhandene Dateien werden nicht überschrieben.\n\n"
 "• Schwellwert: ab welcher Helligkeit ein Pixel zum Motiv zählt\n"
 "• Invertieren: für helle Motive auf dunklem Grund\n"
 "• Rand: Abstand des Motivs zum Rand\n"
@@ -37,6 +40,13 @@ DE = [
 "Ein Klick übernimmt das Symbol. Über ⬇ lädt die App bei Bedarf "
 "JetBrainsMono Nerd Font herunter.\n\n"
 "Mit + (Strg+F) legst du fest, welche Systemschriften im Dropdown erscheinen."),
+("Galerie",
+"Zeigt alle Icons aus ~/.config/kait2en-touchbar/icons/. "
+"Mit Suche und Filter findest du, was in keys.toml steht und was unbenutzt ist.\n\n"
+"• Umbenennen: passt keys.toml automatisch mit an\n"
+"• Exportieren: speichert eine Kopie der Datei\n"
+"• Löschen: verschiebt das Icon in den Papierkorb, Tasten zeigen danach ihre Beschriftung\n\n"
+"Änderungen erscheinen nach „Touch Bar neu starten“."),
 ("Icon einer Taste zuweisen",
 "In ~/.config/kait2en-touchbar/keys.toml steht das Icon mit .svg, z. B.:\n\n"
 "[[key]]\n"
@@ -81,6 +91,9 @@ EN = [
 "6. Bottom: Restart Touch Bar → done"),
 ("Image → SVG",
 "High-contrast motifs work best, e.g. black on white.\n\n"
+"Load an image: Open…, drag it from the file manager into the window, or paste with Ctrl+V.\n\n"
+"Several images at once: choose a target folder, each image becomes its own SVG "
+"using the current settings. Existing files are never overwritten.\n\n"
 "• Threshold: brightness at which a pixel counts as motif\n"
 "• Invert: for light motifs on dark background\n"
 "• Padding: space around the motif\n"
@@ -92,6 +105,13 @@ EN = [
 "“Search glyphs” (Ctrl+G) searches all Nerd Font symbols by name. "
 "One click picks a symbol. If needed, ⬇ downloads JetBrainsMono Nerd Font.\n\n"
 "+ (Ctrl+F) chooses which system fonts appear in the dropdown."),
+("Gallery",
+"Shows every icon in ~/.config/kait2en-touchbar/icons/. "
+"Search and filters show what keys.toml uses and what is unused.\n\n"
+"• Rename: updates keys.toml automatically\n"
+"• Export: saves a copy of the file\n"
+"• Delete: moves the icon to the trash, keys then show their label\n\n"
+"Changes appear after “Restart Touch Bar”."),
 ("Assigning the icon to a key",
 "In ~/.config/kait2en-touchbar/keys.toml the icon is referenced with .svg, e.g.:\n\n"
 "[[key]]\n"

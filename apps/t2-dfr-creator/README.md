@@ -3,8 +3,12 @@
 GTK4/Libadwaita tool that creates icons for personal keys of
 [kait2en-touchbar](../t2-touchbar/README.md).
 
-- **Image → SVG**: convert PNG/JPG/… into a white SVG via potrace
+- **Image → SVG**: convert PNG/JPG/… into a white SVG via potrace;
+  open it, drop it into the window or paste it with Ctrl+V
+- **Several images at once**: each becomes its own SVG in a folder you choose
 - **Text/Glyph → SVG**: letters, symbols and Nerd Font glyphs (search or code)
+- **Gallery**: search, rename, export and delete your icons and see which keys
+  use them. Renaming also updates keys.toml, deleting moves to the trash
 - Adjustable output size (24–128 px), default 24×24
 - Live preview at Touch Bar size
 - One click: save the icon to ~/.config/kait2en-touchbar/icons/ and copy
@@ -14,7 +18,8 @@ GTK4/Libadwaita tool that creates icons for personal keys of
 
 No root rights are needed at runtime. Everything stays in the user's config.
 
-Tested on Fedora 45, MacBook Pro 13" 2020 (A2251).
+Version 0.3.0 was tested on Fedora 45, MacBook Pro 13" 2020 (A2251). The
+0.5.0 changes have not been tested with kait2en-touchbar on hardware yet.
 
 ## Usage
 
@@ -23,7 +28,8 @@ Tested on Fedora 45, MacBook Pro 13" 2020 (A2251).
 3. Click **Restart Touch Bar** (systemctl --user restart kait2en-touchbar).
 
 Icons are limited to 256 KiB. The label stays required and is shown if the
-icon is missing or invalid.
+icon is missing or invalid. Restart the Touch Bar after renaming or deleting
+an icon.
 
 ## Installation
 

@@ -33,13 +33,22 @@ reboot, or remove it with
 
 Optional. Creates white SVG icons for the personal keys.
 
-- **Image to SVG**: converts PNG, JPG and similar images.
+- **Image to SVG**: converts PNG, JPG and similar images. Open an image,
+  drop it into the window or paste it with Ctrl+V.
+- **Several images at once**: saves each one as its own SVG in a folder you
+  choose.
 - **Text or glyph to SVG**: letters, symbols and Nerd Font glyphs.
+- **Gallery**: shows your icons and which keys use them. Icons can be
+  searched, renamed, exported and deleted. Renaming also updates `keys.toml`.
+  Deleted icons go to the trash and the key shows its label.
 - Shows a live preview at Touch Bar size.
 - Saves the icon to `~/.config/kait2en-touchbar/icons/` and copies
   `icon = "name.svg"` to the clipboard.
 - Opens `~/.config/kait2en-touchbar/keys.toml` and restarts the Touch Bar
   service.
 
-Paste the copied line into a key in `keys.toml`. It is installed with the
-KAIT2EN applications. Start it from the app menu or run `t2-dfr-creator`.
+Paste the copied line into a key in `keys.toml`. After renaming or deleting an
+icon, restart the Touch Bar from the app.
+
+It is installed with the KAIT2EN applications. Start it from the app menu or
+run `t2-dfr-creator`.

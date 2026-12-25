@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 mordu646 <dwaldecker@pm.me>
 """T2 DFR Creator – Bild/Text -> Touch-Bar-SVG für kait2en-touchbar (GTK4/Libadwaita)."""
+import io
 import json
 import platform
 import re
@@ -15,18 +16,19 @@ from pathlib import Path
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 from PIL import Image, ImageDraw, ImageFont
 
+from .batch import convert_all, is_image, safe_name
+from .gallery import Gallery
+from .keys import CONFIG_DIR, KEYS_FILE, MAX_SVG, write_atomic
 from .vectorize import raster_to_svg
 from . import i18n
 from .i18n import tr
 from . import help as helptext
 
-VERSION = "0.3.0"
+VERSION = "0.5.0"
 WIKI = "https://wiki.mordulab.bid"
-CONFIG_DIR = Path(GLib.get_user_config_dir()) / "kait2en-touchbar"
-MAX_SVG = 256 * 1024
 NERD = "JetBrainsMono Nerd Font"
 NERD_URL = "https://github.com/ryanoasis/nerd-fonts/releases/latest/download/JetBrainsMono.zip"
 CFG = Path.home() / ".config/dfr-creator/fonts.json"
@@ -188,7 +190,8 @@ class Win(Adw.ApplicationWindow):
         super().__init__(application=app, title="T2 DFR Creator")
         self.set_default_size(900, -1)
         self.svg = None
-        self.src = None
+        self.src = None            # Pfad oder BytesIO (Zwischenablage)
+        self._auto_name = ""       # zuletzt automatisch gesetzter Icon-Name
         self._pending = 0
         self.favs = load_favs()
 
@@ -206,7 +209,10 @@ class Win(Adw.ApplicationWindow):
                                         tr("Bild → SVG"), "image-x-generic-symbolic")
         self.stack.add_titled_with_icon(self._text_page(), "text",
                                         tr("Text/Glyph → SVG"), "insert-text-symbolic")
-        self.stack.connect("notify::visible-child", self.schedule)
+        self.gallery = Gallery(self)
+        self.stack.add_titled_with_icon(self.gallery.page, "gallery",
+                                        tr("Galerie"), "view-grid-symbolic")
+        self.stack.connect("notify::visible-child", self.on_tab)
 
         menu = Gio.Menu()
         menu.append(tr("Glyphen suchen…"), "win.glyphs")
@@ -230,7 +236,10 @@ class Win(Adw.ApplicationWindow):
         body = Gtk.Box(spacing=24, margin_top=18, margin_bottom=18,
                        margin_start=18, margin_end=18)
         body.append(self.stack)
-        body.append(self._preview_box())
+        self.side = Gtk.Stack()     # rechts: Vorschau oder Details der Galerie
+        self.side.add_named(self._preview_box(), "preview")
+        self.side.add_named(self.gallery.details, "gallery")
+        body.append(self.side)
 
         self.toast = Adw.ToastOverlay(child=body)
         tv = Adw.ToolbarView(content=self.toast)
@@ -245,9 +254,23 @@ class Win(Adw.ApplicationWindow):
             b = Gtk.Button(label=label)
             b.connect("clicked", cb)
             bar.append(b)
+            if cb == self.on_install:
+                self.install_btn = b
         tv.add_bottom_bar(bar)
         tv.set_bottom_bar_style(Adw.ToolbarStyle.RAISED)
         self.set_content(tv)
+
+        # CAPTURE: auch über Textfeldern annehmen, sonst fügen die den Pfad als Text ein
+        drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        drop.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        drop.connect("drop", self.on_drop)
+        tv.add_controller(drop)
+
+        keys = Gtk.ShortcutController(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keys.add_shortcut(Gtk.Shortcut.new(
+            Gtk.ShortcutTrigger.parse_string("<Control>v"),
+            Gtk.CallbackAction.new(self.on_paste)))
+        self.add_controller(keys)
 
     # ---------- Seiten ----------
     def _image_page(self):
@@ -255,7 +278,7 @@ class Win(Adw.ApplicationWindow):
                                  description=tr("PNG, JPG, … – dunkles Motiv auf hellem Grund"))
         btn = Gtk.Button(label=tr("Öffnen…"), valign=Gtk.Align.CENTER)
         btn.connect("clicked", self.on_open)
-        self.file_row = row(tr("Datei"), btn, tr("keine Datei gewählt"))
+        self.file_row = row(tr("Datei"), btn, tr("öffnen, ins Fenster ziehen oder Strg+V"))
         g.add(self.file_row)
         self.thr = scale(1, 254, 1, 128, self.schedule)
         g.add(row(tr("Schwellwert"), self.thr))
@@ -613,27 +636,42 @@ class Win(Adw.ApplicationWindow):
 
     # ---------- Logik ----------
     def notify(self, msg):
-        self.toast.add_toast(Adw.Toast(title=GLib.markup_escape_text(msg), timeout=3))
+        self.toast.add_toast(Adw.Toast(title=GLib.markup_escape_text(msg), timeout=6))
 
     def icon_name(self):
-        n = re.sub(r"[^A-Za-z0-9_-]", "_", self.name.get_text().strip())
-        return n or "icon"
+        return safe_name(self.name.get_text())
+
+    def on_tab(self, *_):
+        gallery = self.stack.get_visible_child_name() == "gallery"
+        self.side.set_visible_child_name("gallery" if gallery else "preview")
+        self.install_btn.set_visible(not gallery)
+        self.refresh_gallery()
+        self.schedule()
+
+    def refresh_gallery(self):
+        if self.stack.get_visible_child_name() == "gallery":
+            self.gallery.refresh()
 
     def schedule(self, *_):
         if self._pending:
             GLib.source_remove(self._pending)
         self._pending = GLib.timeout_add(200, self.render)
 
+    def image_opts(self):
+        """Regler der Bildseite in der Reihenfolge von raster_to_svg."""
+        return (int(self.thr.get_value()), self.inv.get_active(),
+                self.pad.get_value(), int(self.turd.get_value()),
+                size_of(self.isize))
+
     def render(self):
         self._pending = 0
+        if self.stack.get_visible_child_name() == "gallery":
+            return False
         try:
             if self.stack.get_visible_child_name() == "image":
                 if not self.src:
                     return False
-                svg = raster_to_svg(self.src, int(self.thr.get_value()),
-                                    self.inv.get_active(), self.pad.get_value(),
-                                    int(self.turd.get_value()),
-                                    size_of(self.isize))
+                svg = raster_to_svg(self.src, *self.image_opts())
             else:
                 txt = parse_glyph(self.text.get_text())
                 if not txt:
@@ -655,18 +693,119 @@ class Win(Adw.ApplicationWindow):
         f.add_mime_type("image/*")
         filters = Gio.ListStore.new(Gtk.FileFilter)
         filters.append(f)
-        Gtk.FileDialog(title=tr("Bild öffnen"), filters=filters).open(self, None, self._opened)
+        Gtk.FileDialog(title=tr("Bild öffnen"), filters=filters).open_multiple(self, None, self._opened)
 
     def _opened(self, dlg, res):
         try:
-            file = dlg.open_finish(res)
+            files = dlg.open_multiple_finish(res)
         except GLib.Error:
             return
-        self.src = file.get_path()
-        self.file_row.set_subtitle(Path(self.src).name)
-        if not self.name.get_text():
-            self.name.set_text(Path(self.src).stem)
+        self.add_files(list(files))
+
+    # ---------- Eingabe: Öffnen, Drag & Drop, Strg+V ----------
+    def on_drop(self, _target, value, _x, _y):
+        self.add_files(value.get_files())
+        return True
+
+    def on_paste(self, *_):
+        if self.get_visible_dialog():
+            return False
+        formats = self.get_clipboard().get_formats().union_deserialize_gtypes()
+        # Text in Textfeldern ganz normal einfügen lassen
+        if isinstance(self.get_focus(), Gtk.Editable) and formats.contain_gtype(str):
+            return False
+        for kind in (Gdk.Texture, Gdk.FileList):
+            if formats.contain_gtype(kind):
+                self.get_clipboard().read_value_async(
+                    kind, GLib.PRIORITY_DEFAULT, None, self._pasted)
+                return True
+        self.notify(tr("Kein Bild in der Zwischenablage"))
+        return True
+
+    def _pasted(self, clipboard, res):
+        try:
+            value = clipboard.read_value_finish(res)
+        except GLib.Error as e:
+            return self.notify(tr("Fehler: ") + e.message)
+        if isinstance(value, Gdk.Texture):
+            png = value.save_to_png_bytes().get_data()
+            self.load_image(io.BytesIO(png), tr("Bild aus der Zwischenablage"), "")
+        else:
+            self.add_files(value.get_files())
+
+    def add_files(self, files):
+        """Ein Bild kommt in die Vorschau, mehrere werden einzeln gespeichert."""
+        good, skipped = [], []
+        for f in files:
+            path = f.get_path()
+            if path and is_image(path):
+                good.append(path)
+            else:
+                skipped.append(f.get_basename() or f.get_uri())
+        if len(good) > 1:
+            Gtk.FileDialog(title=tr("Zielordner für {} SVGs wählen").format(len(good)),
+                           initial_folder=Gio.File.new_for_path(str(Path(good[0]).parent)),
+                           ).select_folder(self, None, self._folder_chosen, good, skipped)
+            return
+        if good:
+            self.load_image(good[0], Path(good[0]).name, Path(good[0]).stem)
+        if skipped:
+            self.report([], skipped, [])
+
+    def load_image(self, src, label, name):
+        self.src = src
+        self.svg = None  # altes Motiv nicht unter neuem Namen installieren
+        self.big.set_paintable(None)
+        self.small.set_paintable(None)
+        self.file_row.set_subtitle(GLib.markup_escape_text(label))
+        if self.name.get_text() in ("", self._auto_name):
+            self.name.set_text(name)
+            self._auto_name = name
+        self.stack.set_visible_child_name("image")
         self.schedule()
+
+    def _folder_chosen(self, dlg, res, good, skipped):
+        try:
+            folder = dlg.select_folder_finish(res).get_path()
+        except GLib.Error:
+            return self.notify(tr("Abgebrochen"))
+        if not folder:
+            return self.notify(tr("Ordner ist nicht lokal erreichbar"))
+        opts = self.image_opts()
+        busy = Adw.Toast(title=tr("Wandle {} Bilder um …").format(len(good)), timeout=0)
+        self.toast.add_toast(busy)
+
+        def work():
+            done, failed = convert_all(good, folder, *opts)
+            GLib.idle_add(finish, done, failed)
+
+        def finish(done, failed):
+            busy.dismiss()
+            self.report(done, skipped, failed)
+            return False
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def report(self, done, skipped, failed):
+        """Ergebnis als Toast; mehrzeilig, damit Dateinamen lesbar bleiben."""
+        def some(names):
+            return ", ".join(names[:3]) + (" …" if len(names) > 3 else "")
+
+        lines = []
+        if done:
+            lines.append(tr("{} SVGs gespeichert in {}").format(len(done), done[0].parent))
+        if skipped:
+            lines.append(tr("{} übersprungen (Format nicht unterstützt): {}")
+                         .format(len(skipped), some(skipped)))
+        if failed:
+            lines.append(tr("{} fehlgeschlagen:").format(len(failed)))
+            lines += [f"• {n}: {tr(e)[:80]}" for n, e in failed[:3]]
+            if len(failed) > 3:
+                lines.append("…")
+        label = Gtk.Label(label="\n".join(lines), wrap=True, xalign=0,
+                          wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=60,
+                          css_classes=["heading"])
+        self.toast.add_toast(Adw.Toast(custom_title=label, timeout=10))
 
     def on_save(self, _b):
         if not self.svg:
@@ -683,7 +822,7 @@ class Win(Adw.ApplicationWindow):
         self.notify(tr("Gespeichert: ") + f"{f.get_path()}")
 
     def on_edit_config(self, _b):
-        cfg = CONFIG_DIR / "keys.toml"
+        cfg = KEYS_FILE
         try:
             if not cfg.exists():
                 cfg.parent.mkdir(parents=True, exist_ok=True)
@@ -711,9 +850,7 @@ class Win(Adw.ApplicationWindow):
         dest = CONFIG_DIR / "icons" / name
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dest.with_name(name + ".tmp")
-            tmp.write_bytes(data)
-            tmp.replace(dest)
+            write_atomic(dest, data)
         except OSError as e:
             return self.notify(tr("Fehler: ") + f"{e}")
         Gdk.Display.get_default().get_clipboard().set(f'icon = "{name}"')
