@@ -55,6 +55,7 @@ pub trait Panel {
 fn open_panel(desktop: Desktop, product: &str, curve: &Curve) -> Result<Option<Box<dyn Panel>>> {
     match desktop {
         Desktop::Gnome => gnome::open(product, curve),
+        Desktop::Kde => Ok(None),
     }
 }
 
