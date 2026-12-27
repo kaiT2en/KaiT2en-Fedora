@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 André Eikmeyer <andre.eikmeyer@kait2en.org>
+// Copyright (C) 2026 Julian A. <jul.alx@outlook.com>
 
 //! Automatic display brightness for T2 Intel Macs, following macOS.
 //!
@@ -9,12 +10,8 @@
 //! the brightness by hand pauses the automatics, and one second after the
 //! last movement the curve learns the new point.
 //!
-//! On GNOME the service writes through mutter with gnome-shell's own
-//! automatics off. Its shell extension moves the slider along, so the slider
-//! and the brightness keys always start from the real brightness.
-//!
-//! This was the standalone t2-autobrightness service. It runs as a thread of
-//! the t2-truetone daemon and gets its lux from the shared sensor poller.
+//! Desktop-specific backlight control, settings handoff, and manual-change
+//! watching live behind the [`Panel`] trait in [`gnome`].
 
 pub mod backlight;
 pub mod curve;
@@ -25,16 +22,16 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
-use zbus::blocking::Connection;
+use anyhow::{Context, Result};
 
-use backlight::Backlight;
 use curve::Curve;
+
+use crate::desktop::Desktop;
 
 const COMMIT_DELAY: Duration = Duration::from_secs(1);
 const MIN_STEP: Duration = Duration::from_millis(10);
@@ -43,47 +40,21 @@ const DEAD_BAND: f32 = 0.2;
 const STEPS_PER_UNIT: f32 = 1024.0;
 pub const EXTENSION: &str = "kait2en-autobrightness@kait2en";
 
-/// The built-in panel: written through mutter, read back from the kernel.
+/// Desktop-specific built-in panel backlight backend.
 /// Brightness inside the service is linear, `raw / max`.
-struct Panel<'a> {
-    connection: &'a Connection,
-    backlight: Backlight,
-    actual: PathBuf,
+pub trait Panel {
+    fn linear(&self) -> Result<f32>;
+    fn min_linear(&self) -> f32;
+    fn raw(&self, linear: f32) -> i32;
+    fn show(&mut self, linear: f32) -> Result<()>;
+    fn watch(&self, sender: Sender<()>);
+    fn take_over(&self, state: &Path) -> Result<()>;
+    fn restore(&self, state: &Path);
 }
 
-impl<'a> Panel<'a> {
-    fn find(connection: &'a Connection, backlight: Backlight) -> Result<Self> {
-        let read = |path: &Path| fs::read_to_string(path).ok()?.trim().parse::<i32>().ok();
-        let device = fs::read_dir("/sys/class/backlight")
-            .context("reading /sys/class/backlight")?
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .find(|device| read(&device.join("max_brightness")) == Some(backlight.max))
-            .ok_or_else(|| anyhow!("no backlight device with max {}", backlight.max))?;
-        Ok(Panel { connection, backlight, actual: device.join("actual_brightness") })
-    }
-
-    fn linear(&self) -> Result<f32> {
-        let text = fs::read_to_string(&self.actual).with_context(|| format!("reading {}", self.actual.display()))?;
-        Ok(text.trim().parse::<f32>()? / self.backlight.max as f32)
-    }
-
-    fn min_linear(&self) -> f32 {
-        self.backlight.min as f32 / self.backlight.max as f32
-    }
-
-    fn raw(&self, linear: f32) -> i32 {
-        ((linear * self.backlight.max as f32).round() as i32).clamp(self.backlight.min, self.backlight.max)
-    }
-
-    /// mutter hands out a new serial when the monitor setup changes, so a
-    /// refused write is retried once with fresh data.
-    fn show(&mut self, linear: f32) -> Result<()> {
-        let value = self.raw(linear);
-        if backlight::set(self.connection, &self.backlight, value).is_ok() {
-            return Ok(());
-        }
-        self.backlight = backlight::read(self.connection)?.ok_or_else(|| anyhow!("the built-in backlight is gone"))?;
-        backlight::set(self.connection, &self.backlight, value)
+fn open_panel(desktop: Desktop, product: &str, curve: &Curve) -> Result<Option<Box<dyn Panel>>> {
+    match desktop {
+        Desktop::Gnome => gnome::open(product, curve),
     }
 }
 
@@ -141,54 +112,38 @@ pub struct Live {
 }
 
 /// Run until `stop` is set. Lux arrives on `lux` from the shared sensor.
-pub fn run(lux: Receiver<f32>, stop: Arc<AtomicBool>, live: Arc<Mutex<Live>>) -> Result<()> {
+pub fn run(desktop: Desktop, lux: Receiver<f32>, stop: Arc<AtomicBool>, live: Arc<Mutex<Live>>) -> Result<()> {
     let state = state_dir()?;
     fs::create_dir_all(&state).with_context(|| format!("creating {}", state.display()))?;
     migrate(&state);
     let curve_path = state.join("curve");
-    let saved_settings = state.join("gnome-settings");
 
-    // Without a controllable built-in panel there is nothing to do.
-    let connection = Connection::session().context("connecting to the session bus")?;
-    let Some(backlight) = backlight::read(&connection)? else {
-        return unsupported("mutter reports no built-in backlight");
-    };
-    let mut panel = match Panel::find(&connection, backlight) {
-        Ok(panel) => panel,
-        Err(error) => return unsupported(&format!("{error:#}")),
-    };
     let product = fs::read_to_string("/sys/class/dmi/id/product_name").unwrap_or_default();
     let product = product.trim();
     let curve = Curve::load(&curve_path).unwrap_or_else(|| Curve::factory(product));
-    log(&format!(
-        "{product}, {} range {}..{}, curve {curve:?}",
-        panel.backlight.connector, panel.backlight.min, panel.backlight.max
-    ));
 
-    gnome::take_over(&saved_settings)?;
-    if let Err(error) = gnome::enable_extension(EXTENSION) {
-        log(&format!("enabling the shell extension failed: {error:#}"));
-    }
-    shell::disable_auto_target(&connection)?;
-    let result = run_loop(lux, &stop, &live, &mut panel, curve, &curve_path);
-    if let Err(error) = gnome::restore(&saved_settings) {
-        log(&format!("restoring GNOME settings failed: {error:#}"));
-    }
+    let Some(mut panel) = open_panel(desktop, product, &curve)? else {
+        return Ok(());
+    };
+
+    panel.take_over(&state)?;
+    let (manual_sender, manual) = mpsc::channel();
+    panel.watch(manual_sender);
+    let result = run_loop(lux, manual, &stop, &live, panel.as_mut(), curve, &curve_path);
+    panel.restore(&state);
     *live.lock().unwrap() = Live::default();
     result
 }
 
 fn run_loop(
     readings: Receiver<f32>,
+    manual: Receiver<()>,
     stop: &AtomicBool,
     live: &Mutex<Live>,
-    panel: &mut Panel,
+    panel: &mut dyn Panel,
     mut curve: Curve,
     curve_path: &Path,
 ) -> Result<()> {
-    let (manual_sender, manual) = mpsc::channel();
-    shell::watch(manual_sender);
-
     let mut ramp: Option<Ramp> = None;
     let mut commit_at: Option<Instant> = None;
     let mut lux: Option<f32> = None;
@@ -233,7 +188,7 @@ fn run_loop(
             // The T2 only reports real changes, so every macOS event retargets.
             // Polling sees every sample, so a running fade only restarts when
             // its own target is off by the dead band.
-            let reference = ramp.as_ref().map_or(current, |active| active.target);
+            let reference = ramp.as_ref().map_or(current, |active| active.target).max(1e-6);
             let same_raw = panel.raw(target) == panel.raw(current);
             if !same_raw && (force || (target - reference).abs() / reference >= DEAD_BAND) {
                 let next = Ramp::new(current, target, now);
@@ -267,9 +222,8 @@ fn run_loop(
     Ok(())
 }
 
-fn unsupported(reason: &str) -> Result<()> {
+pub(crate) fn unsupported(reason: &str) {
     log(&format!("automatic brightness has nothing to control: {reason}"));
-    Ok(())
 }
 
 fn state_base() -> Result<PathBuf> {

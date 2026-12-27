@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 André Eikmeyer <andre.eikmeyer@kait2en.org>
+// Copyright (C) 2026 Julian A. <jul.alx@outlook.com>
 //! GNOME Night Light writes the same gamma LUT. While t2-truetone controls the
 //! white point, Night Light is turned off. Its previous value is kept and
 //! restored when t2-truetone gives control back. Automatic brightness keeps
@@ -71,5 +72,17 @@ pub fn give_back(key: (&str, &str)) {
     }
     if let Err(e) = fs::remove_file(&p) {
         log(&format!("could not remove {}: {e}", p.display()));
+    }
+}
+
+pub struct GnomeNightLight;
+
+impl crate::desktop::NightLight for GnomeNightLight {
+    fn sync(&mut self, take_over_flag: bool) {
+        if take_over_flag {
+            take_over(NIGHT_LIGHT);
+        } else {
+            give_back(NIGHT_LIGHT);
+        }
     }
 }

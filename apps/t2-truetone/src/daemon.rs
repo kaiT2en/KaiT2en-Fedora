@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 André Eikmeyer <andre.eikmeyer@kait2en.org>
-//! Session daemon: sensor in, gamma LUT and brightness target out, at 10 Hz.
+// Copyright (C) 2026 Julian A. <jul.alx@outlook.com>
+//! Session daemon: sensor in, display color gains and brightness target out, at 10 Hz.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -12,97 +13,17 @@ use anyhow::Result;
 use crate::als::{self, Sample};
 use crate::autobright;
 use crate::config::{self, Config};
-use crate::gamma::{self, Base, LUT_LEN};
-use crate::gnome;
+use crate::desktop::{self, Desktop, DisplayOutput, TICK};
 use crate::model::{self, Locus, Vec3};
-use crate::mutter::{Mutter, Panel};
 use crate::night;
 use crate::status::{self, Status};
 
-const TICK: Duration = Duration::from_millis(100);
 const CHECK_EVERY: Duration = Duration::from_secs(3);
-const GAIN_EPS: f64 = 2e-4;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
-}
-
-struct Output {
-    mutter: Mutter,
-    panel: Panel,
-    base: Base,
-    sent: Option<[f64; 3]>,
-    checked: Instant,
-}
-
-impl Output {
-    fn open() -> Result<Self> {
-        let mutter = Mutter::connect()?;
-        let panel = mutter.panel()?;
-        let cur = mutter.get_gamma(&panel)?;
-        let base = if cur[0].len() != LUT_LEN {
-            let b = gamma::base_from(&cur);
-            gamma::save_base(&b);
-            b
-        } else {
-            gamma::load_base().unwrap_or_else(gamma::identity)
-        };
-        Ok(Output { mutter, panel, base, sent: None, checked: Instant::now() })
-    }
-
-    /// Re-read the panel and detect a LUT that mutter rewrote on its own.
-    fn check(&mut self) -> Result<()> {
-        self.checked = Instant::now();
-        let panel = self.mutter.panel()?;
-        if panel.serial != self.panel.serial || panel.crtc != self.panel.crtc {
-            self.panel = panel;
-            self.sent = None;
-        }
-        let len = self.mutter.gamma_len(&self.panel)?;
-        if len != LUT_LEN {
-            let cur = self.mutter.get_gamma(&self.panel)?;
-            self.base = gamma::base_from(&cur);
-            gamma::save_base(&self.base);
-            self.sent = None;
-        }
-        Ok(())
-    }
-
-    fn apply(&mut self, gains: [f64; 3]) -> Result<()> {
-        if let Some(s) = self.sent {
-            if (0..3).all(|i| (s[i] - gains[i]).abs() < GAIN_EPS) {
-                return Ok(());
-            }
-        }
-        self.mutter.set_gamma(&self.panel, &gamma::build(&self.base, gains))?;
-        self.sent = Some(gains);
-        Ok(())
-    }
-
-    /// Fade back to the base LUT over about 1.5 s.
-    fn restore(&mut self) {
-        let from = self.sent.unwrap_or([1.0; 3]);
-        for i in 1..=15 {
-            let t = i as f64 / 15.0;
-            let k = t * t * (3.0 - 2.0 * t);
-            let g = [0, 1, 2].map(|c| from[c] + (1.0 - from[c]) * k);
-            if let Err(e) = self.mutter.set_gamma(&self.panel, &gamma::build(&self.base, g)) {
-                eprintln!("t2-truetone: could not restore the panel LUT: {e:#}");
-                return;
-            }
-            std::thread::sleep(TICK);
-        }
-    }
-}
-
-fn gnome_sync(c: &Config) {
-    if c.true_tone || c.night {
-        gnome::take_over(gnome::NIGHT_LIGHT);
-    } else {
-        gnome::give_back(gnome::NIGHT_LIGHT);
-    }
 }
 
 fn smooth_lab(state: &mut Option<Vec3>, target: Vec3, dt: f64, tau: f64) -> Vec3 {
@@ -133,19 +54,19 @@ struct Brightness {
 }
 
 impl Brightness {
-    fn start(live: Arc<Mutex<autobright::Live>>) -> Self {
+    fn start(desktop: Desktop, live: Arc<Mutex<autobright::Live>>) -> Self {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let handle = std::thread::spawn(move || {
-            if let Err(e) = autobright::run(rx, flag, live) {
+            if let Err(e) = autobright::run(desktop, rx, flag, live) {
                 autobright::log(&format!("{e:#}"));
             }
         });
         Brightness { tx, stop, handle }
     }
 
-    /// Stop and wait, which gives GNOME its settings back.
+    /// Stop and wait, which gives the desktop environment its settings back.
     fn stop(self) {
         self.stop.store(true, Ordering::SeqCst);
         if self.handle.join().is_err() {
@@ -159,22 +80,26 @@ pub fn run() -> Result<()> {
         libc::signal(libc::SIGTERM, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);
     }
+    let desktop = desktop::detect();
+    eprintln!("t2-truetone: starting daemon (desktop: {desktop:?})");
+
     let (tx, rx) = mpsc::channel::<Sample>();
     std::thread::spawn(move || als::run(vec![tx]));
 
     let locus = Locus::new();
     let mut cfg = config::load();
     let mut cfg_mtime = config::mtime();
-    gnome_sync(&cfg);
+    let mut night_light = desktop.night_light();
+    night_light.sync(cfg.true_tone || cfg.night);
 
-    let mut out: Option<Output> = None;
+    let mut out: Option<Box<dyn DisplayOutput>> = None;
     let mut out_retry = Instant::now();
     let mut last_err: Option<String> = None;
     let mut sample: Option<Sample> = None;
     let d65_lab = model::lab(&model::xy_to_xyz(model::D65, 100.0));
     let mut lab_state: Option<Vec3> = Some(d65_lab);
     let live = Arc::new(Mutex::new(autobright::Live::default()));
-    let mut bright: Option<Brightness> = cfg.auto_brightness.then(|| Brightness::start(live.clone()));
+    let mut bright: Option<Brightness> = cfg.auto_brightness.then(|| Brightness::start(desktop, live.clone()));
     let mut last = Instant::now();
     let mut last_status = Instant::now() - Duration::from_secs(10);
     let mut status_failed = false;
@@ -189,14 +114,14 @@ pub fn run() -> Result<()> {
             cfg_mtime = m;
             let new = config::load();
             if new.auto_brightness && bright.is_none() {
-                bright = Some(Brightness::start(live.clone()));
+                bright = Some(Brightness::start(desktop, live.clone()));
             } else if !new.auto_brightness {
                 if let Some(b) = bright.take() {
                     b.stop();
                 }
             }
             cfg = new;
-            gnome_sync(&cfg);
+            night_light.sync(cfg.true_tone || cfg.night);
         }
         while let Ok(s) = rx.try_recv() {
             sample = Some(s);
@@ -222,7 +147,7 @@ pub fn run() -> Result<()> {
         gains = gains.map(|v| v / gm);
 
         if out.is_none() && out_retry <= Instant::now() {
-            match Output::open() {
+            match desktop.open_output() {
                 Ok(o) => {
                     out = Some(o);
                     last_err = None;
@@ -235,7 +160,7 @@ pub fn run() -> Result<()> {
         }
         if let Some(o) = out.as_mut() {
             let mut res = Ok(());
-            if o.checked.elapsed() >= CHECK_EVERY {
+            if o.checked().elapsed() >= CHECK_EVERY {
                 res = o.check();
             }
             if res.is_ok() {
@@ -285,6 +210,7 @@ pub fn run() -> Result<()> {
     if let Some(o) = out.as_mut() {
         o.restore();
     }
+    drop(night_light);
     if let Err(e) = std::fs::remove_file(status::path()) {
         if e.kind() != std::io::ErrorKind::NotFound {
             eprintln!("t2-truetone: could not remove {}: {e}", status::path().display());
