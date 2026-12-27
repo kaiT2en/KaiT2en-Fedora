@@ -11,11 +11,12 @@
 //! last movement the curve learns the new point.
 //!
 //! Desktop-specific backlight control, settings handoff, and manual-change
-//! watching live behind the [`Panel`] trait in [`gnome`].
+//! watching live behind the [`Panel`] trait in [`gnome`] and [`kde`].
 
 pub mod backlight;
 pub mod curve;
 pub mod gnome;
+pub mod kde;
 pub mod shell;
 
 use std::env;
@@ -55,7 +56,7 @@ pub trait Panel {
 fn open_panel(desktop: Desktop, product: &str, curve: &Curve) -> Result<Option<Box<dyn Panel>>> {
     match desktop {
         Desktop::Gnome => gnome::open(product, curve),
-        Desktop::Kde => Ok(None),
+        Desktop::Kde => kde::open(product, curve),
     }
 }
 
