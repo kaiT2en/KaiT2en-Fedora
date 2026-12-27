@@ -3,6 +3,7 @@
 // Copyright (C) 2026 Julian A. <jul.alx@outlook.com>
 //! Session daemon: sensor in, display color gains and brightness target out, at 10 Hz.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -19,6 +20,44 @@ use crate::night;
 use crate::status::{self, Status};
 
 const CHECK_EVERY: Duration = Duration::from_secs(3);
+/// Rolling median window over 2 Hz ALS samples (~2.5 s) to reject transient
+/// low-light chromaticity spikes without lagging sustained lighting changes.
+const FILTER_WINDOW: usize = 5;
+
+struct SampleFilter {
+    window: VecDeque<Sample>,
+}
+
+impl SampleFilter {
+    fn new() -> Self {
+        SampleFilter { window: VecDeque::with_capacity(FILTER_WINDOW) }
+    }
+
+    fn push(&mut self, s: Sample) -> Sample {
+        if self.window.len() == FILTER_WINDOW {
+            self.window.pop_front();
+        }
+        self.window.push_back(s);
+        let median = |mut vals: Vec<f64>| -> f64 {
+            vals.sort_by(|a, b| a.total_cmp(b));
+            let mid = vals.len() / 2;
+            if vals.len() % 2 == 1 {
+                vals[mid]
+            } else {
+                0.5 * (vals[mid - 1] + vals[mid])
+            }
+        };
+        Sample {
+            lux: median(self.window.iter().map(|x| x.lux).collect()),
+            xy: [
+                median(self.window.iter().map(|x| x.xy[0]).collect()),
+                median(self.window.iter().map(|x| x.xy[1]).collect()),
+            ],
+            cct: median(self.window.iter().map(|x| x.cct).collect()),
+            at: s.at,
+        }
+    }
+}
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -95,6 +134,7 @@ pub fn run() -> Result<()> {
     let mut out: Option<Box<dyn DisplayOutput>> = None;
     let mut out_retry = Instant::now();
     let mut last_err: Option<String> = None;
+    let mut sample_filter = SampleFilter::new();
     let mut sample: Option<Sample> = None;
     let d65_lab = model::lab(&model::xy_to_xyz(model::D65, 100.0));
     let mut lab_state: Option<Vec3> = Some(d65_lab);
@@ -124,7 +164,7 @@ pub fn run() -> Result<()> {
             night_light.sync(cfg.true_tone || cfg.night);
         }
         while let Ok(s) = rx.try_recv() {
-            sample = Some(s);
+            sample = Some(sample_filter.push(s));
             // The thread ends on its own when there is no panel to control.
             if bright.as_ref().is_some_and(|b| b.tx.send(s.lux as f32).is_err()) {
                 if let Some(b) = bright.take() {
@@ -217,4 +257,30 @@ pub fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn median_filter_rejects_low_light_spikes() {
+        let mut f = SampleFilter::new();
+        let mk = |lux, x, y, cct| Sample { lux, xy: [x, y], cct, at: Instant::now() };
+        for _ in 0..4 {
+            f.push(mk(3.0, 0.386, 0.471, 4026.0));
+        }
+        // Single noisy spike should not shift the filtered reading.
+        let out = f.push(mk(2.3, 0.327, 0.628, 6788.0));
+        assert!((out.lux - 3.0).abs() < 1e-9);
+        assert!((out.cct - 4026.0).abs() < 1e-9);
+        assert!((out.xy[0] - 0.386).abs() < 1e-9);
+
+        // Sustained lighting change shifts cleanly after 3 of 5 samples.
+        f.push(mk(45.0, 0.313, 0.329, 6500.0));
+        f.push(mk(45.0, 0.313, 0.329, 6500.0));
+        let settled = f.push(mk(45.0, 0.313, 0.329, 6500.0));
+        assert!((settled.lux - 45.0).abs() < 1e-9);
+        assert!((settled.cct - 6500.0).abs() < 1e-9);
+    }
 }
