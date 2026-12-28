@@ -192,9 +192,12 @@ pub struct Visibility {
     endpoint_id: [u8; 4],
     info: Vec<u8>,
     adapter: Option<OwnedObjectPath>,
-    advertising: bool,
+    /// how many of `ADV_PATHS` are currently registered with BlueZ
+    registered: usize,
     /// the send window looks for AirDrop receivers, see `set_paused`
     paused: bool,
+    /// between logind PrepareForSleep(true) and PrepareForSleep(false)
+    sleeping: bool,
     psm: u16,
     /// the GATT advertisement, also answered over L2CAP
     advertisement: Arc<RwLock<Arc<Vec<u8>>>>,
@@ -234,8 +237,9 @@ impl Visibility {
             endpoint_id,
             info: endpoint_info(DeviceType::Laptop, name),
             adapter: None,
-            advertising: false,
+            registered: 0,
             paused: false,
+            sleeping: false,
             psm,
             advertisement,
             previous: None,
@@ -254,10 +258,10 @@ impl Visibility {
             Some((path, powered, address))
         });
         let Some((path, _, address)) = adapter.filter(|(_, powered, _)| *powered) else {
-            self.advertising = false;
+            self.registered = 0;
             return Ok(());
         };
-        if self.advertising || self.paused {
+        if self.registered == ADV_PATHS.len() || self.paused || self.sleeping {
             return Ok(());
         }
         if self.adapter.as_ref() != Some(&path) {
@@ -290,16 +294,19 @@ impl Visibility {
             .path(path.clone())?
             .build()
             .await?;
+        self.registered = 0;
         for adv_path in ADV_PATHS {
             let adv_path = ObjectPath::try_from(adv_path)?;
             // after a power cycle BlueZ may still hold the old registration
             let _ = manager.unregister_advertisement(&adv_path).await;
-            if let Err(err) = manager.register_advertisement(&adv_path, HashMap::new()).await {
-                warn!("BLE advertisement {adv_path}: {err}");
+            match manager.register_advertisement(&adv_path, HashMap::new()).await {
+                Ok(()) => self.registered += 1,
+                Err(err) => warn!("BLE advertisement {adv_path}: {err}"),
             }
         }
-        self.advertising = true;
-        info!("visible over Bluetooth on {path} ({address})");
+        if self.registered == ADV_PATHS.len() {
+            info!("visible over Bluetooth on {path} ({address})");
+        }
         Ok(())
     }
 
@@ -360,23 +367,12 @@ impl Visibility {
 }
 
 impl Visibility {
-    /// Takes the BLE advertisements off the air while the send window looks
-    /// for AirDrop receivers. The controller sends its advertisements in
-    /// turns, next to these two the AirDrop advertisement of t2-drop rarely
-    /// reaches the Macs nearby. GATT, RFCOMM and L2CAP stay up.
-    pub async fn set_paused(&mut self, paused: bool) {
-        if self.paused == paused {
+    async fn unregister_advertisements(&mut self) {
+        if self.registered == 0 {
             return;
         }
-        self.paused = paused;
-        if !paused {
-            info!("Bluetooth advertising resumed");
-            refresh(self).await;
-            return;
-        }
-        info!("Bluetooth advertising paused for an AirDrop search");
+        self.registered = 0;
         let Some(adapter) = self.adapter.clone() else { return };
-        self.advertising = false;
         let result: Result<()> = async {
             let manager = LeAdvertisingManager1Proxy::builder(&self.connection)
                 .path(adapter)?
@@ -389,7 +385,45 @@ impl Visibility {
         }
         .await;
         if let Err(err) = result {
-            warn!("Bluetooth: pause advertising: {err:#}");
+            warn!("Bluetooth: unregister advertisements: {err:#}");
+        }
+    }
+
+    /// Takes the BLE advertisements off the air while the send window looks
+    /// for AirDrop receivers. The controller sends its advertisements in
+    /// turns, next to these two the AirDrop advertisement of t2-drop rarely
+    /// reaches the Macs nearby. GATT, RFCOMM and L2CAP stay up.
+    pub async fn set_paused(&mut self, paused: bool) {
+        if self.paused == paused {
+            return;
+        }
+        self.paused = paused;
+        if !paused {
+            info!("Bluetooth advertising resumed");
+            if !self.sleeping {
+                refresh(self).await;
+            }
+            return;
+        }
+        info!("Bluetooth advertising paused for an AirDrop search");
+        self.unregister_advertisements().await;
+    }
+
+    /// Pauses the BLE advertisements before suspend and brings them back on
+    /// wake unless they are already paused for an AirDrop search.
+    pub async fn set_sleeping(&mut self, sleeping: bool) {
+        if self.sleeping == sleeping {
+            return;
+        }
+        self.sleeping = sleeping;
+        if sleeping {
+            info!("going to sleep, pausing Bluetooth advertisements");
+            self.unregister_advertisements().await;
+        } else {
+            info!("resumed");
+            if !self.paused {
+                refresh(self).await;
+            }
         }
     }
 }

@@ -57,7 +57,8 @@ then the Mac opens a Wi-Fi hotspot `T2AirShare-…` next to its normal Wi-Fi
 connection and the transfer moves there. The phone joins it on its own.
 
 - Bluetooth on the Mac has to be on. While T2 AirShare is visible, the Mac
-  is also visible to other Bluetooth devices, as Android needs it.
+  is also visible to other Bluetooth devices, as Android needs it. Its
+  Bluetooth advertisements pause before suspend and resume after wake.
 - On the phone, choose Share, then Quick Share, then the name of the Mac.
   The Mac shows up with its hostname.
 - A phone that is not trusted yet raises a notification with the files, the
