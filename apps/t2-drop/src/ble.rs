@@ -16,7 +16,7 @@ use log::{debug, warn};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, MatchRule, MessageStream, interface, proxy};
 
-use crate::mgmt::{self, ScanTiming};
+use crate::mgmt::{self, AdvTiming, ScanTiming};
 
 const ADVERTISEMENT_PATH: &str = "/org/t2drop/advertisement";
 const APPLE: u16 = 0x004c;
@@ -125,11 +125,26 @@ fn apple_data(value: &Value<'_>) -> Option<Vec<u8>> {
 /// (TemporaryTimeout, 30 s by default), paired ones stay.
 const PAIRED_LOST: Duration = Duration::from_secs(30);
 
-/// LE scan timing while looking for senders: 30 ms out of every 300 ms.
-/// A Mac advertises every 30 ms while its AirDrop window is open.
-const SENDER_SCAN: ScanTiming = ScanTiming { interval: 480, window: 48 };
+/// LE scan timing while looking for senders: 30 ms out of every 120 ms (25%).
+/// iPhones advertise AirDrop beacons more sparsely than Macs; 25% duty cycle
+/// cuts receive wake-up latency by ~2.5x while leaving 75% airtime for Wi-Fi.
+const SENDER_SCAN: ScanTiming = ScanTiming { interval: 192, window: 48 };
 /// The kernel's discovery timing, 11.25 ms out of 11.25 ms
 const KERNEL_SCAN: ScanTiming = ScanTiming { interval: 0x12, window: 0x12 };
+
+/// Fast LE advertising interval while waking AirDrop receivers: 25-40 ms
+/// (units of 0.625 ms), instead of the Linux kernel's 1280 ms default.
+const AIRDROP_ADV: AdvTiming = AdvTiming { min: 40, max: 64 };
+/// The kernel's default LE advertising interval: 1280 ms.
+const KERNEL_ADV: AdvTiming = AdvTiming { min: 0x0800, max: 0x0800 };
+
+/// Lowers the adapter's LE advertising interval for fast AirDrop wake-up,
+/// returning the timing to restore when the beacon stops.
+fn speed_up_adv(index: u16) -> Result<AdvTiming> {
+    let before = mgmt::adv_timing(index)?;
+    mgmt::set_adv_timing(index, AIRDROP_ADV)?;
+    Ok(if before == AIRDROP_ADV { KERNEL_ADV } else { before })
+}
 
 /// The adapter index of a BlueZ adapter path like /org/bluez/hci0.
 fn adapter_index(path: &OwnedObjectPath) -> Option<u16> {
@@ -329,22 +344,45 @@ impl BeaconScanner {
 pub struct AirDropBeacon {
     connection: Connection,
     adapter: OwnedObjectPath,
+    /// Adapter index and the advertising interval to set back
+    restore: Option<(u16, AdvTiming)>,
 }
 
 impl AirDropBeacon {
     pub async fn start() -> Result<Self> {
         let connection = Connection::system().await.context("system bus")?;
         let adapter = le_adapter(&connection).await?;
-        connection.object_server().at(ADVERTISEMENT_PATH, Advertisement).await?;
-        LEAdvertisingManager1Proxy::builder(&connection)
-            .path(adapter.clone())?
-            .build()
-            .await?
-            .register_advertisement(&ObjectPath::try_from(ADVERTISEMENT_PATH)?, HashMap::new())
-            .await
-            .context("register AirDrop advertisement")?;
+        let restore = match adapter_index(&adapter) {
+            Some(index) => match tokio::task::spawn_blocking(move || speed_up_adv(index)).await? {
+                Ok(before) => Some((index, before)),
+                Err(err) => {
+                    warn!("speed up the Bluetooth advertising interval: {err:#}");
+                    None
+                }
+            },
+            None => None,
+        };
+        let register: Result<()> = async {
+            connection.object_server().at(ADVERTISEMENT_PATH, Advertisement).await?;
+            LEAdvertisingManager1Proxy::builder(&connection)
+                .path(adapter.clone())?
+                .build()
+                .await?
+                .register_advertisement(&ObjectPath::try_from(ADVERTISEMENT_PATH)?, HashMap::new())
+                .await
+                .context("register AirDrop advertisement")?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = register {
+            let _ = connection.object_server().remove::<Advertisement, _>(ADVERTISEMENT_PATH).await;
+            if let Some((index, timing)) = restore {
+                let _ = tokio::task::spawn_blocking(move || mgmt::set_adv_timing(index, timing)).await;
+            }
+            return Err(err);
+        }
         debug!("AirDrop advertisement on {}", adapter.as_str());
-        Ok(Self { connection, adapter })
+        Ok(Self { connection, adapter, restore })
     }
 
     pub async fn stop(self) {
@@ -358,6 +396,12 @@ impl AirDropBeacon {
             let _ = manager.unregister_advertisement(&path).await;
         }
         let _ = self.connection.object_server().remove::<Advertisement, _>(ADVERTISEMENT_PATH).await;
+        if let Some((index, timing)) = self.restore {
+            let r = tokio::task::spawn_blocking(move || mgmt::set_adv_timing(index, timing)).await;
+            if let Ok(Err(err)) = r {
+                warn!("set the Bluetooth advertising interval back: {err:#}");
+            }
+        }
     }
 }
 
