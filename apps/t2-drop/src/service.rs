@@ -9,13 +9,13 @@
 //! agent asks its user and saves them with the user's rights.
 //!
 //! Receiving follows macOS 15: while an agent is registered and its
-//! session is active and unlocked, the service scans Bluetooth LE for the
-//! AirDrop advertisement of senders. It brings AWDL up and advertises the
-//! own AirDrop service while one is near, BlueZ forgets a sender 30 s after
-//! its last advertisement, and stops then unless a transfer goes on. Before sleep everything is taken down, after
-//! resume it comes back as needed. Without an agent the service exits
-//! after a minute without callers and is started again by D-Bus
-//! activation.
+//! session is active and unlocked, the service passively monitors
+//! Bluetooth LE for the AirDrop advertisement of senders. It brings AWDL
+//! up and advertises the own AirDrop service while one is near, forgets a
+//! sender 30 s after its last advertisement, and stops then unless a
+//! transfer goes on. Before sleep everything is taken down, after resume
+//! it comes back as needed. Without an agent the service exits after a
+//! minute without callers and is started again by D-Bus activation.
 
 use std::collections::HashSet;
 use std::ffi::CString;
@@ -34,7 +34,7 @@ use zbus::zvariant::{OwnedFd, OwnedObjectPath};
 use zbus::{Connection, fdo, interface, proxy};
 
 use crate::airdrop::{File, SendProgress};
-use crate::ble::{AirDropBeacon, BeaconScanner, BluetoothOff};
+use crate::ble::{AirDropBeacon, BeaconScanner, BluetoothOff, SENDER_LOST};
 use crate::logind;
 use crate::receive::{Ask, Handler};
 use crate::session::{ReceiverInfo, SendRequest, Session};
@@ -98,6 +98,8 @@ struct State {
     incoming: usize,
     /// Whether a sender was near at the last housekeeping
     sender_near: bool,
+    /// When an AirDrop sender was last heard over BLE or actively connected
+    last_sender_at: Option<Instant>,
     receivers: Vec<ReceiverInfo>,
     /// Since when AWDL is not needed
     idle_since: Option<Instant>,
@@ -246,7 +248,7 @@ impl Sender {
     async fn update_scanner(&self, wanted: bool) {
         let scanner = self.state.lock().unwrap().scanner.take();
         let scanner = match scanner {
-            Some(scanner) if wanted && scanner.alive().await => Some(scanner),
+            Some(scanner) if wanted && scanner.alive() => Some(scanner),
             Some(scanner) => {
                 scanner.stop().await;
                 None
@@ -284,14 +286,23 @@ impl Sender {
             (state.agent.is_some(), state.uploading > 0, state.incoming > 0)
         };
         self.busy.store(uploading || incoming, Ordering::Relaxed);
-        // Keep the BLE sender scanner running during incoming transfers so we
-        // don't drop `sender_near` and withdraw the AirDrop service mid-transfer
-        // or churn BlueZ discovery between consecutive sends.
-        self.update_scanner(has_agent && usable && !uploading).await;
+        // Pause BLE scanning during both outgoing and incoming transfers so
+        // AWDL gets full use of the shared Broadcom radio.
+        self.update_scanner(has_agent && usable && !uploading && !incoming).await;
 
         let (receive, browsing_or_sending, want_beacon, want_awdl) = {
             let mut state = self.state.lock().unwrap();
-            let sender_near = state.scanner.as_ref().is_some_and(BeaconScanner::sender_near);
+            if !has_agent || !usable {
+                state.last_sender_at = None;
+            } else {
+                if state.incoming > 0 {
+                    state.last_sender_at = Some(Instant::now());
+                }
+                if let Some(seen) = state.scanner.as_ref().and_then(BeaconScanner::last_seen) {
+                    state.last_sender_at = Some(state.last_sender_at.map_or(seen, |prev| prev.max(seen)));
+                }
+            }
+            let sender_near = state.last_sender_at.is_some_and(|t| t.elapsed() < SENDER_LOST);
             if sender_near != state.sender_near {
                 state.sender_near = sender_near;
                 info!("AirDrop sender {}", if sender_near { "nearby" } else { "gone" });
@@ -369,6 +380,8 @@ impl Sender {
         let (session, scanner) = {
             let mut state = self.state.lock().unwrap();
             state.receivers.clear();
+            state.last_sender_at = None;
+            state.sender_near = false;
             (state.session.take(), state.scanner.take())
         };
         self.receiving.store(false, Ordering::Relaxed);
