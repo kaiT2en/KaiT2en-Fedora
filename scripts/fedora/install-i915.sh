@@ -206,7 +206,6 @@ for patch_file in "${PATCH_FILES[@]}"; do
 done
 
 i915_dir="$kernel_tree/drivers/gpu/drm/i915"
-display_helper_dir="$kernel_tree/drivers/gpu/drm/display"
 kunit_line='obj-$(CONFIG_DRM_I915_KUNIT_TEST) += display/tests/'
 if grep -qxF "$kunit_line" "$i915_dir/Makefile"; then
 	info "disabling the i915 KUnit tests for the external build"
@@ -220,29 +219,23 @@ rewrite_trace_path "$i915_dir/display/intel_display_trace.h" \
 	../../drivers/gpu/drm/i915/display display
 rewrite_trace_path "$i915_dir/gvt/trace.h" ../../drivers/gpu/drm/i915/gvt gvt
 
-# The Apple panel quirk lives in drm_display_helper, the PSR handshake and
-# the gmux brightness restore in i915.
-info "building drm_display_helper for $KVER"
-make -j "$(nproc)" -C "$build_tree" M="$display_helper_dir" modules
 info "building i915 for $KVER"
 make -j "$(nproc)" -C "$build_tree" M="$i915_dir" modules
 
-staging="$workdir/modules"
-for module in "$display_helper_dir/drm_display_helper.ko" "$i915_dir/i915.ko"; do
-	[[ -f "$module" ]] || fail "${module##*/} was not built"
-	install -Dpm 0644 "$module" "$staging/${module##*/}"
-	strip --strip-debug "$staging/${module##*/}" ||
-		warn "could not strip debug info, installing a larger, unstripped ${module##*/}"
-	xz --check=crc32 --lzma2=dict=1MiB -f "$staging/${module##*/}"
-done
+[[ -f "$i915_dir/i915.ko" ]] || fail "i915.ko was not built"
+install -pm 0644 "$i915_dir/i915.ko" "$workdir/i915.ko"
+strip --strip-debug "$workdir/i915.ko" ||
+	warn "could not strip debug info, installing a larger, unstripped i915.ko"
+xz --check=crc32 --lzma2=dict=1MiB -f "$workdir/i915.ko"
 
-info "installing patched i915 modules for $KVER"
+info "installing patched i915 for $KVER"
 install -d -m 0755 "$MODULE_DIR"
-install -m 0644 "$staging/drm_display_helper.ko.xz" "$staging/i915.ko.xz" "$MODULE_DIR/"
+install -m 0644 "$workdir/i915.ko.xz" "$MODULE_DIR/"
+rm -f -- "$MODULE_DIR/drm_display_helper.ko.xz"
 depmod -a "$KVER"
 if ((DEFER_INITRAMFS == 0)); then
 	dracut --force "/boot/initramfs-$KVER.img" "$KVER"
 fi
 
-info "patched i915 modules installed for $KVER"
+info "patched i915 installed for $KVER"
 info "reboot into $KVER, then verify with: modinfo -n i915"
