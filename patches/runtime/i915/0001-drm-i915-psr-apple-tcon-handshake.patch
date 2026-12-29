@@ -1,0 +1,92 @@
+Subject: [PATCH] drm/i915/psr: enable PSR on Apple eDP panels
+---
+--- a/drivers/gpu/drm/i915/display/intel_psr.c
++++ b/drivers/gpu/drm/i915/display/intel_psr.c
+@@ -231,4 +231,7 @@ static bool psr_global_enabled(struct intel_dp *intel_dp)
+ 	switch (intel_dp->psr.debug & I915_PSR_DEBUG_MODE_MASK) {
+ 	case I915_PSR_DEBUG_DEFAULT:
++		if (intel_has_dpcd_quirk(intel_dp, QUIRK_APPLE_PSR_HANDSHAKE))
++			return true;
++
+ 		return intel_dp_is_edp(intel_dp) ?
+ 			connector->panel.vbt.psr.enable : true;
+@@ -670,5 +673,6 @@ static void _psr_init_dpcd(struct intel_dp *intel_dp, struct intel_connector *co
+ 		    connector->dp.psr_caps.dpcd[0]);
+ 
+-	if (drm_dp_has_quirk(&intel_dp->desc, DP_DPCD_QUIRK_NO_PSR)) {
++	if (drm_dp_has_quirk(&intel_dp->desc, DP_DPCD_QUIRK_NO_PSR) &&
++	    !intel_has_dpcd_quirk(intel_dp, QUIRK_APPLE_PSR_HANDSHAKE)) {
+ 		drm_dbg_kms(display->drm,
+ 			    "PSR support not currently available for this panel\n");
+@@ -840,4 +844,7 @@ static void _psr_enable_sink(struct intel_dp *intel_dp,
+ }
+ 
++#define APPLE_SINK_PSR_SETUP	0x4d2
++#define APPLE_SINK_PSR_TRIGGER	0x4d4
++
+ static void intel_psr_enable_sink(struct intel_dp *intel_dp,
+ 				  const struct intel_crtc_state *crtc_state)
+@@ -845,7 +852,17 @@ static void intel_psr_enable_sink(struct intel_dp *intel_dp,
+ 	intel_alpm_enable_sink(intel_dp, crtc_state);
+ 
+-	crtc_state->has_panel_replay ?
+-		_panel_replay_enable_sink(intel_dp, crtc_state) :
++	if (crtc_state->has_panel_replay) {
++		_panel_replay_enable_sink(intel_dp, crtc_state);
++	} else {
++		bool apple_psr = intel_has_dpcd_quirk(intel_dp, QUIRK_APPLE_PSR_HANDSHAKE);
++
++		if (apple_psr)
++			drm_dp_dpcd_write_byte(&intel_dp->aux, APPLE_SINK_PSR_SETUP, 0x01);
++
+ 		_psr_enable_sink(intel_dp, crtc_state);
++
++		if (apple_psr)
++			drm_dp_dpcd_write_byte(&intel_dp->aux, APPLE_SINK_PSR_TRIGGER, 0x01);
++	}
+ 
+ 	if (intel_dp_is_edp(intel_dp))
+--- a/drivers/gpu/drm/i915/display/intel_quirks.c
++++ b/drivers/gpu/drm/i915/display/intel_quirks.c
+@@ -10,4 +10,5 @@
+ #include "intel_display_core.h"
+ #include "intel_display_types.h"
++#include "intel_dp.h"
+ #include "intel_quirks.h"
+ 
+@@ -87,4 +88,15 @@ static void quirk_edp_limit_rate_hbr2(struct intel_display *display)
+ }
+ 
++static void quirk_apple_psr_handshake(struct intel_dp *intel_dp)
++{
++	struct intel_display *display = to_intel_display(intel_dp);
++
++	if (!intel_dp_is_edp(intel_dp))
++		return;
++
++	intel_set_dpcd_quirk(intel_dp, QUIRK_APPLE_PSR_HANDSHAKE);
++	drm_info(display->drm, "Applying Apple PSR handshake quirk\n");
++}
++
+ static void quirk_disable_edp_panel_replay(struct intel_dp *intel_dp)
+ {
+@@ -288,4 +300,11 @@ static struct intel_quirk intel_quirks[] = {
+ 
+ static const struct intel_dpcd_quirk intel_dpcd_quirks[] = {
++	{
++		.device = DEVICE_ID_ANY,
++		.subsystem_vendor = PCI_VENDOR_ID_APPLE,
++		.subsystem_device = PCI_ANY_ID,
++		.sink_oui = SINK_OUI(0x00, 0x10, 0xfa),
++		.hook = quirk_apple_psr_handshake,
++	},
+ 	/* Dell Precision 5490 */
+ 	{
+--- a/drivers/gpu/drm/i915/display/intel_quirks.h
++++ b/drivers/gpu/drm/i915/display/intel_quirks.h
+@@ -21,4 +21,5 @@ enum intel_quirk_id {
+ 	QUIRK_NO_PPS_BACKLIGHT_POWER_HOOK,
+ 	QUIRK_FW_SYNC_LEN,
++	QUIRK_APPLE_PSR_HANDSHAKE,
+ 	QUIRK_EDP_LIMIT_RATE_HBR2,
+ 	QUIRK_DISABLE_EDP_PANEL_REPLAY,
