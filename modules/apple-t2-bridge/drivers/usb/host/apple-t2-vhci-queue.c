@@ -21,6 +21,7 @@ int bce_vhci_message_queue_create(struct bce_vhci *vhci,
 {
 	int status;
 
+	spin_lock_init(&ret->lock);
 	ret->cq = apple_bce_cq_create(vhci->bce, VHCI_EVENT_QUEUE_EL_COUNT);
 	if (!ret->cq)
 		return -EINVAL;

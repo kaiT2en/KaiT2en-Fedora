@@ -931,24 +931,32 @@ static int bce_vhci_urb_continue_in(struct bce_vhci_urb *urb)
 	return 0;
 }
 
+static struct bce_vhci_message_queue *
+bce_vhci_urb_request_queue(struct bce_vhci_urb *urb)
+{
+	struct bce_vhci *vhci = urb->q->vhci;
+
+	if (usb_endpoint_xfer_int(&urb->urb->ep->desc))
+		return &vhci->msg_interrupt;
+	return &vhci->msg_asynchronous;
+}
+
 static int bce_vhci_urb_data_transfer_in(struct bce_vhci_urb *urb,
 					 unsigned long *timeout)
 {
+	struct bce_vhci_message_queue *mq = bce_vhci_urb_request_queue(urb);
 	struct bce_vhci_message msg;
 	u32 request_length;
 	int reservation1, reservation2 = -EFAULT;
 	int status;
 
-	/* The firmware request and the inbound DMA submission must be queued as a pair. */
-	reservation1 = apple_bce_sq_reserve(urb->q->vhci->msg_asynchronous.sq,
-					    timeout);
+	reservation1 = apple_bce_sq_reserve(mq->sq, timeout);
 	if (!reservation1)
 		reservation2 = apple_bce_sq_reserve(urb->q->sq_in, timeout);
 	if (reservation1 || reservation2) {
 		pr_err("Failed to reserve a submission for URB data transfer\n");
 		if (!reservation1)
-			apple_bce_sq_unreserve(
-				urb->q->vhci->msg_asynchronous.sq);
+			apple_bce_sq_unreserve(mq->sq);
 		return -ENOMEM;
 	}
 
@@ -957,20 +965,20 @@ static int bce_vhci_urb_data_transfer_in(struct bce_vhci_urb *urb,
 	status = bce_vhci_urb_prepare_in_submission(urb, request_length);
 	if (status) {
 		apple_bce_sq_unreserve(urb->q->sq_in);
-		apple_bce_sq_unreserve(urb->q->vhci->msg_asynchronous.sq);
+		apple_bce_sq_unreserve(mq->sq);
 		pr_err("[%02x] failed to prepare SG IN submission: %d\n",
 		       urb->q->endp_addr, status);
 		return status;
 	}
 
-	spin_lock(&urb->q->vhci->msg_asynchronous_lock);
+	spin_lock(&mq->lock);
 	msg.cmd = BCE_VHCI_CMD_TRANSFER_REQUEST;
 	msg.status = 0;
 	msg.param1 = ((urb->urb->ep->desc.bEndpointAddress & 0x8Fu) << 8) |
 		     urb->q->dev_addr;
 	msg.param2 = request_length;
-	bce_vhci_message_queue_write(&urb->q->vhci->msg_asynchronous, &msg);
-	spin_unlock(&urb->q->vhci->msg_asynchronous_lock);
+	bce_vhci_message_queue_write(mq, &msg);
+	spin_unlock(&mq->lock);
 
 	apple_bce_sq_submit(urb->q->sq_in);
 

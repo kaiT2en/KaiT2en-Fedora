@@ -45,6 +45,7 @@ struct bce_vhci_message_queue {
 	struct apple_bce_sq *sq;
 	struct bce_vhci_message *data;
 	dma_addr_t dma_addr;
+	spinlock_t lock;
 };
 
 typedef void (*bce_vhci_event_queue_callback)(struct bce_vhci_event_queue *q,
