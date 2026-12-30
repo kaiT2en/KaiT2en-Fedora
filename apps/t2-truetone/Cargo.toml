@@ -3,7 +3,7 @@ name = "t2-truetone"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "Ambient white point adaptation, evening mode and automatic brightness for T2 MacBooks under GNOME"
+description = "Ambient white point adaptation, evening mode and automatic brightness for T2 MacBooks under GNOME and KDE Plasma"
 
 [lib]
 name = "t2_truetone"

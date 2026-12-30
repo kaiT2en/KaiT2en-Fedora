@@ -1,0 +1,7 @@
+{
+    "KPlugin": {
+        "Description": "Applies ambient white-point RGB channel factors to the internal display for t2-truetone",
+        "EnabledByDefault": true,
+        "Name": "T2 TrueTone"
+    }
+}
