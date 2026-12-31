@@ -165,6 +165,7 @@ static int t2audio_probe(struct pci_dev *dev, const struct pci_device_id *id)
 			&t2audio->bs->devices[sdev->buf_id];
 
 		if (sdev->out_stream_cnt == 1 &&
+		    sdev->out_streams[0].alsa_hw_desc &&
 		    !strcmp(dev->name, "Speaker")) {
 			struct snd_pcm_hardware *hw =
 				sdev->out_streams[0].alsa_hw_desc;
@@ -438,6 +439,8 @@ static void t2audio_init_dev(struct t2audio_device *a,
 	char *uid;
 
 	sdev = kzalloc_obj(*sdev);
+	if (!sdev)
+		goto fail;
 
 	if (t2audio_cmd_get_property(a, &buf, dev_id, dev_id,
 				     t2audio_prop(T2AUDIO_PROP_SCOPE_GLOBAL,
@@ -911,7 +914,8 @@ static void t2audio_init_bs_stream(struct t2audio_device *a,
 
 	if (strm->buffer_cnt == 1) {
 		strm->alsa_hw_desc = kmalloc_obj(*strm->alsa_hw_desc);
-		if (t2audio_create_hw_info(&strm->desc, strm->alsa_hw_desc,
+		if (!strm->alsa_hw_desc ||
+		    t2audio_create_hw_info(&strm->desc, strm->alsa_hw_desc,
 					   strm->buffers[0].size)) {
 			kfree(strm->alsa_hw_desc);
 			strm->alsa_hw_desc = NULL;
@@ -982,7 +986,8 @@ static void t2audio_init_bs_stream_host(struct t2audio_device *a,
 	strm->buffers[0].type = T2AUDIO_DMA_BUF_COHERENT;
 
 	strm->alsa_hw_desc = kmalloc_obj(*strm->alsa_hw_desc);
-	if (t2audio_create_hw_info(&strm->desc, strm->alsa_hw_desc,
+	if (!strm->alsa_hw_desc ||
+	    t2audio_create_hw_info(&strm->desc, strm->alsa_hw_desc,
 				   strm->buffers[0].size)) {
 		kfree(strm->alsa_hw_desc);
 		strm->alsa_hw_desc = NULL;
@@ -1080,6 +1085,8 @@ void t2audio_handle_prop_change(struct t2audio_device *a,
 	struct t2audio_prop_change_work_struct *work;
 
 	work = kmalloc_obj(*work);
+	if (!work)
+		return;
 	work->a = a;
 	INIT_WORK(&work->ws, t2audio_handle_prop_change_work);
 	t2audio_msg_read_property_changed(msg, &work->dev, &work->obj,
