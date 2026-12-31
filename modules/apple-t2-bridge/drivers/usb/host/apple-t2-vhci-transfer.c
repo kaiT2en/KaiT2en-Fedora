@@ -81,7 +81,6 @@ void bce_vhci_create_transfer_queue(struct bce_vhci *vhci,
 void bce_vhci_destroy_transfer_queue(struct bce_vhci *vhci,
 				     struct bce_vhci_transfer_queue *q)
 {
-	flush_work(&vhci->w_fw_events);
 	cancel_work_sync(&q->w_reset);
 	cancel_work_sync(&q->w_cancel);
 	bce_vhci_transfer_queue_giveback(q);
