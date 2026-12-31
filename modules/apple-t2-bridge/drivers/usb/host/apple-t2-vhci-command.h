@@ -264,7 +264,7 @@ bce_vhci_cmd_endpoint_set_state(struct bce_vhci_command_queue *q,
 	cmd.param2 = (u64)new_state;
 	status = bce_vhci_command_queue_execute(q, &cmd, &res,
 						BCE_VHCI_CMD_TIMEOUT_SHORT);
-	if (status != BCE_VHCI_INTERNAL_ERROR && status != BCE_VHCI_NO_POWER)
+	if (!status)
 		*ret_state = (enum bce_vhci_endpoint_state)res.param2;
 	return status;
 }

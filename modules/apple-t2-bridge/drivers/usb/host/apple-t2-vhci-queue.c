@@ -301,7 +301,7 @@ static int __bce_vhci_command_queue_execute(struct bce_vhci_command_queue *cq,
 	}
 	if (res->status == BCE_VHCI_SUCCESS)
 		return 0;
-	return res->status;
+	return -EREMOTEIO;
 }
 
 int bce_vhci_command_queue_execute(struct bce_vhci_command_queue *cq,
