@@ -700,8 +700,7 @@ bce_vhci_transfer_queue_init_pending_urbs(struct bce_vhci_transfer_queue *q)
 	}
 }
 
-static int bce_vhci_urb_data_start(struct bce_vhci_urb *urb,
-				   unsigned long *timeout);
+static int bce_vhci_urb_data_start(struct bce_vhci_urb *urb);
 
 static bool bce_vhci_urb_uses_sg(struct bce_vhci_urb *urb)
 {
@@ -826,7 +825,7 @@ static int bce_vhci_urb_init(struct bce_vhci_urb *vurb)
 	if (vurb->is_control)
 		vurb->state = BCE_VHCI_URB_CONTROL_WAITING_FOR_SETUP_REQUEST;
 	else
-		status = bce_vhci_urb_data_start(vurb, NULL);
+		status = bce_vhci_urb_data_start(vurb);
 
 	if (!status)
 		--vurb->q->remaining_active_requests;
@@ -955,8 +954,7 @@ bce_vhci_urb_request_queue(struct bce_vhci_urb *urb)
 	return &vhci->msg_asynchronous;
 }
 
-static int bce_vhci_urb_data_transfer_in(struct bce_vhci_urb *urb,
-					 unsigned long *timeout)
+static int bce_vhci_urb_data_transfer_in(struct bce_vhci_urb *urb)
 {
 	struct bce_vhci_message_queue *mq = bce_vhci_urb_request_queue(urb);
 	struct bce_vhci_message msg;
@@ -964,9 +962,9 @@ static int bce_vhci_urb_data_transfer_in(struct bce_vhci_urb *urb,
 	int reservation1, reservation2 = -EFAULT;
 	int status;
 
-	reservation1 = apple_bce_sq_reserve(mq->sq, timeout);
+	reservation1 = apple_bce_sq_reserve(mq->sq, NULL);
 	if (!reservation1)
-		reservation2 = apple_bce_sq_reserve(urb->q->sq_in, timeout);
+		reservation2 = apple_bce_sq_reserve(urb->q->sq_in, NULL);
 	if (reservation1 || reservation2) {
 		pr_err("Failed to reserve a submission for URB data transfer\n");
 		if (!reservation1)
@@ -1000,8 +998,7 @@ static int bce_vhci_urb_data_transfer_in(struct bce_vhci_urb *urb,
 	return 0;
 }
 
-static int bce_vhci_urb_data_start(struct bce_vhci_urb *urb,
-				   unsigned long *timeout)
+static int bce_vhci_urb_data_start(struct bce_vhci_urb *urb)
 {
 	if (urb->dir == DMA_TO_DEVICE) {
 		if (urb->urb->transfer_buffer_length > 0 ||
@@ -1011,7 +1008,7 @@ static int bce_vhci_urb_data_start(struct bce_vhci_urb *urb,
 			urb->state = BCE_VHCI_URB_DATA_TRANSFER_COMPLETE;
 		return 0;
 	} else {
-		return bce_vhci_urb_data_transfer_in(urb, timeout);
+		return bce_vhci_urb_data_transfer_in(urb);
 	}
 }
 
@@ -1297,7 +1294,6 @@ bce_vhci_urb_control_transfer_completion(struct bce_vhci_urb *urb,
 					 struct apple_bce_completion *c)
 {
 	int status;
-	unsigned long timeout;
 
 	if (urb->state == BCE_VHCI_URB_CONTROL_WAITING_FOR_SETUP_COMPLETION) {
 		if (c->data_size != sizeof(struct usb_ctrlrequest))
@@ -1305,8 +1301,7 @@ bce_vhci_urb_control_transfer_completion(struct bce_vhci_urb *urb,
 			       urb->q->endp_addr, c->data_size,
 			       sizeof(struct usb_ctrlrequest));
 
-		timeout = 1000;
-		status = bce_vhci_urb_data_start(urb, &timeout);
+		status = bce_vhci_urb_data_start(urb);
 		if (status) {
 			bce_vhci_urb_complete(urb, status);
 			return -ENOENT;
@@ -1352,7 +1347,7 @@ static void bce_vhci_urb_resume(struct bce_vhci_urb *urb)
 		return;
 
 	if (urb->dir == DMA_FROM_DEVICE) {
-		status = bce_vhci_urb_data_transfer_in(urb, NULL);
+		status = bce_vhci_urb_data_transfer_in(urb);
 	} else {
 		/* The paused OUT submission was flushed; wait for a fresh window. */
 		urb->request_end = urb->receive_offset;
