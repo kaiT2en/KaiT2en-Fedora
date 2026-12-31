@@ -112,11 +112,11 @@ impl Receiver {
         Ok(Self { addr: SocketAddrV6::new(ip, port, 0, scope), config: Arc::new(config) })
     }
 
-    fn connect(&self, timeout: Duration) -> Result<Tls> {
-        let tcp = TcpStream::connect_timeout(&self.addr.into(), Duration::from_secs(3))
+    fn connect(&self, connect_timeout: Duration, io_timeout: Duration) -> Result<Tls> {
+        let tcp = TcpStream::connect_timeout(&self.addr.into(), connect_timeout)
             .with_context(|| format!("connect to {}", self.addr))?;
-        tcp.set_read_timeout(Some(timeout))?;
-        tcp.set_write_timeout(Some(timeout))?;
+        tcp.set_read_timeout(Some(io_timeout))?;
+        tcp.set_write_timeout(Some(io_timeout))?;
         let name = ServerName::IpAddress(std::net::IpAddr::V6(*self.addr.ip()).into());
         let conn = ClientConnection::new(self.config.clone(), name)?;
         Ok(StreamOwned::new(conn, tcp))
@@ -151,7 +151,7 @@ impl Receiver {
 
     /// The name the receiver shows for itself, None if it does not answer.
     pub fn discover(&self) -> Result<Option<String>> {
-        let mut tls = self.connect(Duration::from_secs(15))?;
+        let mut tls = self.connect(Duration::from_millis(1500), Duration::from_secs(5))?;
         tls.write_all(&self.request("/Discover", &plist_bytes(Dictionary::new())?, &[]))?;
         let reply = read_reply(&mut BufReader::new(&mut tls))?;
         if reply.status != 200 {
@@ -203,7 +203,37 @@ impl Receiver {
         gz.write_all(&cpio_odc(&archive_files))?;
         let archive = gz.finish()?;
 
-        let mut tls = self.connect(wait)?;
+        // Retry transient TCP connect failures on AWDL before sending /Ask so
+        // a missed Availability Window or a receiver still waking port 8770
+        // never fails the transfer or sends duplicate prompts.
+        let mut tls = {
+            let mut last_err = None;
+            let mut connected = None;
+            for attempt in 1..=3 {
+                match self.connect(Duration::from_secs(3), wait) {
+                    Ok(t) => {
+                        connected = Some(t);
+                        break;
+                    }
+                    Err(err) => {
+                        let refused = err
+                            .chain()
+                            .any(|c| c.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::ConnectionRefused));
+                        last_err = Some(err);
+                        if attempt < 3 {
+                            // Give a waking iPhone ~1 s to open port 8770 on ConnectionRefused;
+                            // retry timeouts faster.
+                            let pause = if refused { Duration::from_secs(1) } else { Duration::from_millis(250) };
+                            std::thread::sleep(pause);
+                        }
+                    }
+                }
+            }
+            match connected {
+                Some(t) => t,
+                None => return Err(last_err.unwrap()),
+            }
+        };
         tls.write_all(&self.request("/Ask", &plist_bytes(ask)?, &[]))?;
         tls.write_all(&self.head(
             "/Upload",

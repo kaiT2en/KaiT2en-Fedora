@@ -7,19 +7,25 @@
 //! sharingd does before it starts its own server.
 
 use std::collections::HashMap;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use futures_util::StreamExt;
 use log::{debug, warn};
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
-use zbus::{Connection, MatchRule, MessageStream, interface, proxy};
+use zbus::{Connection, interface, proxy};
 
-use crate::mgmt::{self, ScanTiming};
+use crate::mgmt::{self, AdvMonitor, AdvPattern, AdvTiming, MonitorEvent, ScanTiming};
 
 const ADVERTISEMENT_PATH: &str = "/org/t2drop/advertisement";
 const APPLE: u16 = 0x004c;
+const EIR_MANUFACTURER_DATA: u8 = 0xff;
+/// Runtime record of the active kernel monitor handle, used to clean up an
+/// orphaned monitor if the daemon is killed abruptly (SIGKILL).
+const MONITOR_STATE_PATH: &str = "/run/t2-drop-adv-monitor";
 /// Type 0x05, length 0x12, 8 zero bytes, version 1, four 16 bit contact
 /// hashes, one zero byte
 const AIRDROP: [u8; 20] = [0x05, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -33,16 +39,6 @@ trait LEAdvertisingManager1 {
     ) -> zbus::Result<()>;
 
     fn unregister_advertisement(&self, advertisement: &ObjectPath<'_>) -> zbus::Result<()>;
-}
-
-#[proxy(interface = "org.bluez.Adapter1", default_service = "org.bluez")]
-trait Adapter1 {
-    fn set_discovery_filter(&self, filter: HashMap<&str, &Value<'_>>) -> zbus::Result<()>;
-    fn start_discovery(&self) -> zbus::Result<()>;
-    fn stop_discovery(&self) -> zbus::Result<()>;
-
-    #[zbus(property)]
-    fn discovering(&self) -> zbus::Result<bool>;
 }
 
 #[proxy(interface = "org.freedesktop.DBus.ObjectManager", default_service = "org.bluez", default_path = "/")]
@@ -113,238 +109,319 @@ fn is_airdrop(data: &[u8]) -> bool {
     false
 }
 
-/// The Apple data in a ManufacturerData property value.
-fn apple_data(value: &Value<'_>) -> Option<Vec<u8>> {
-    let Value::Dict(dict) = value else { return None };
-    let data: HashMap<u16, OwnedValue> = dict.try_clone().ok()?.try_into().ok()?;
-    Vec::<u8>::try_from(data.get(&APPLE)?.try_clone().ok()?).ok()
+/// Whether raw BLE EIR/AD bytes contain an Apple AirDrop (0x05) element.
+fn eir_has_airdrop(mut eir: &[u8]) -> bool {
+    while let Some(&len) = eir.first() {
+        let len = len as usize;
+        if len == 0 {
+            break;
+        }
+        let Some(field) = eir.get(1..1 + len) else { break };
+        if field.len() >= 3
+            && field[0] == EIR_MANUFACTURER_DATA
+            && u16::from_le_bytes([field[1], field[2]]) == APPLE
+            && is_airdrop(&field[3..])
+        {
+            return true;
+        }
+        eir = &eir[1 + len..];
+    }
+    false
 }
 
-/// How long a paired sender counts as near after its last signal. BlueZ
-/// removes devices that are not paired once they stop advertising
-/// (TemporaryTimeout, 30 s by default), paired ones stay.
-const PAIRED_LOST: Duration = Duration::from_secs(30);
+/// How long a sender counts as near after its last AirDrop advertisement.
+pub(crate) const SENDER_LOST: Duration = Duration::from_secs(30);
 
-/// LE scan timing while looking for senders: 30 ms out of every 300 ms.
-/// A Mac advertises every 30 ms while its AirDrop window is open.
-const SENDER_SCAN: ScanTiming = ScanTiming { interval: 480, window: 48 };
-/// The kernel's discovery timing, 11.25 ms out of 11.25 ms
-const KERNEL_SCAN: ScanTiming = ScanTiming { interval: 0x12, window: 0x12 };
+/// LE passive scan timing for the advertisement monitor: 30 ms every 120 ms
+/// (25% duty cycle, lowered from the kernel's 50% default to leave 75%
+/// airtime for Wi-Fi while still catching iPhone AirDrop beacons quickly).
+const SENDER_SCAN: ScanTiming = ScanTiming { interval: 192, window: 48 };
+/// Kernel default for `le_scan_int_adv_monitor` / `le_scan_window_adv_monitor`
+/// (`DISCOV_LE_SCAN_INT_FAST` / `DISCOV_LE_SCAN_WIN_FAST`: 60 ms / 30 ms).
+const KERNEL_ADV_MONITOR_SCAN: ScanTiming = ScanTiming { interval: 0x0060, window: 0x0030 };
+
+/// Fast LE advertising interval while waking AirDrop receivers: 25-40 ms
+/// (units of 0.625 ms), instead of the Linux kernel's 1280 ms default.
+const AIRDROP_ADV: AdvTiming = AdvTiming { min: 40, max: 64 };
+/// The kernel's default LE advertising interval: 1280 ms.
+const KERNEL_ADV: AdvTiming = AdvTiming { min: 0x0800, max: 0x0800 };
+
+/// Lowers the adapter's LE advertising interval for fast AirDrop wake-up,
+/// returning the timing to restore when the beacon stops.
+fn speed_up_adv(index: u16) -> Result<AdvTiming> {
+    let before = mgmt::adv_timing(index)?;
+    mgmt::set_adv_timing(index, AIRDROP_ADV)?;
+    Ok(if before == AIRDROP_ADV { KERNEL_ADV } else { before })
+}
 
 /// The adapter index of a BlueZ adapter path like /org/bluez/hci0.
 fn adapter_index(path: &OwnedObjectPath) -> Option<u16> {
     path.as_str().rsplit_once("/hci")?.1.parse().ok()
 }
 
-/// Lowers the discovery scan timing of the adapter, returns the timing to
-/// set back. A timing equal to the own one is left over from a run that
-/// did not end cleanly, the kernel's then.
-fn lower_scan(index: u16) -> Result<ScanTiming> {
-    let before = mgmt::discovery_scan(index)?;
-    mgmt::set_discovery_scan(index, SENDER_SCAN)?;
-    Ok(if before == SENDER_SCAN { KERNEL_SCAN } else { before })
+/// Sets the adapter's advertisement-monitor passive scan timing, returning
+/// the previous value to restore on stop.
+fn lower_adv_monitor_scan(index: u16) -> Result<ScanTiming> {
+    let before = mgmt::adv_monitor_scan(index)?;
+    mgmt::set_adv_monitor_scan(index, SENDER_SCAN)?;
+    Ok(if before == SENDER_SCAN { KERNEL_ADV_MONITOR_SCAN } else { before })
 }
 
-/// A BlueZ device that carries the AirDrop element.
-struct Sender {
-    paired: bool,
-    last: Instant,
+fn parse_monitor_state(text: &str) -> Option<(u16, u16)> {
+    let mut parts = text.split_whitespace();
+    let index = parts.next()?.parse().ok()?;
+    let handle = parts.next()?.parse().ok()?;
+    (handle != 0 && parts.next().is_none()).then_some((index, handle))
 }
 
-type Senders = Arc<Mutex<HashMap<OwnedObjectPath, Sender>>>;
-
-fn bool_prop(props: &HashMap<String, OwnedValue>, name: &str) -> Option<bool> {
-    props.get(name).and_then(|v| bool::try_from(v).ok())
-}
-
-/// Updates the senders from the Device1 properties `props` of `path`,
-/// `added` for a new device or a complete property set.
-fn update_sender(senders: &Senders, path: OwnedObjectPath, props: &HashMap<String, OwnedValue>, added: bool) {
-    let mut senders = senders.lock().unwrap();
-    let airdrop = props.get("ManufacturerData").map(|v| apple_data(v).is_some_and(|d| is_airdrop(&d)));
-    let paired = bool_prop(props, "Paired").unwrap_or(false) || bool_prop(props, "Bonded").unwrap_or(false);
-    match (airdrop, senders.get_mut(&path)) {
-        (Some(false), _) => {
-            senders.remove(&path);
+fn cleanup_stale_monitor(index: u16) {
+    let Ok(text) = std::fs::read_to_string(MONITOR_STATE_PATH) else { return };
+    let _ = std::fs::remove_file(MONITOR_STATE_PATH);
+    let Some((saved_index, handle)) = parse_monitor_state(&text) else { return };
+    if saved_index != index {
+        return;
+    }
+    if let Ok(handles) = mgmt::adv_monitor_handles(index)
+        && handles.contains(&handle)
+    {
+        if let Err(err) = mgmt::remove_adv_monitor(index, handle) {
+            warn!("remove stale advertisement monitor {handle}: {err:#}");
+        } else {
+            debug!("removed stale advertisement monitor {handle} on hci{index}");
         }
-        (Some(true), Some(sender)) => sender.last = Instant::now(),
-        (Some(true), None) => {
-            senders.insert(path, Sender { paired: added && paired, last: Instant::now() });
-        }
-        (None, Some(sender)) => {
-            sender.last = Instant::now();
-            if props.contains_key("Paired") || props.contains_key("Bonded") {
-                sender.paired = paired;
-            }
-        }
-        (None, None) => {}
     }
 }
 
-/// Bluetooth LE discovery that tracks the AirDrop senders nearby. BlueZ
-/// reports a new device with its advertisement data once and changes only
-/// when the data changes, so a device that carries the AirDrop element
-/// counts as near until BlueZ removes it. BlueZ ends the discovery when the
-/// connection closes.
+fn save_monitor_handle(index: u16, handle: u16) {
+    if let Err(err) = std::fs::write(MONITOR_STATE_PATH, format!("{index} {handle}\n")) {
+        debug!("record advertisement monitor handle: {err}");
+    }
+}
+
+fn clear_monitor_handle() {
+    let _ = std::fs::remove_file(MONITOR_STATE_PATH);
+}
+
+fn make_eventfd() -> Result<OwnedFd> {
+    // SAFETY: plain Linux syscall, checked below.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error()).context("eventfd");
+    }
+    // SAFETY: fd is a new descriptor owned by nobody else.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn signal_eventfd(fd: &OwnedFd) {
+    let one = 1u64.to_ne_bytes();
+    // SAFETY: valid 8-byte buffer for eventfd write.
+    let _ = unsafe { libc::write(fd.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+}
+
+type Senders = Arc<Mutex<HashMap<[u8; 6], Instant>>>;
+
+/// Passive kernel LE advertisement monitor that tracks nearby AirDrop senders.
+///
+/// Unlike BlueZ's `Adapter1.StartDiscovery()`, a kernel advertisement monitor
+/// leaves adapter discovery stopped so Linux's passive accept-list scan keeps
+/// auto-reconnecting bonded BLE keyboards and mice across sleep and idle.
 pub struct BeaconScanner {
-    connection: Connection,
-    adapter: OwnedObjectPath,
-    /// Adapter index and the scan timing to set back
-    restore: Option<(u16, ScanTiming)>,
     senders: Senders,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    alive: Arc<AtomicBool>,
+    wake: Arc<OwnedFd>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    restore: Option<(u16, ScanTiming)>,
 }
 
 impl BeaconScanner {
     pub async fn start() -> Result<Self> {
         let connection = Connection::system().await.context("system bus")?;
         let adapter_path = le_adapter(&connection).await?;
-        let signals = |interface: &'static str, member: &'static str| -> Result<MatchRule<'static>> {
-            Ok(MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .sender("org.bluez")?
-                .interface(interface)?
-                .member(member)?
-                .build())
-        };
-        let mut changes = MessageStream::for_match_rule(
-            signals("org.freedesktop.DBus.Properties", "PropertiesChanged")?,
-            &connection,
-            None,
-        )
-        .await?;
-        let mut added =
-            MessageStream::for_match_rule(signals("org.freedesktop.DBus.ObjectManager", "InterfacesAdded")?, &connection, None)
-                .await?;
-        let mut removed = MessageStream::for_match_rule(
-            signals("org.freedesktop.DBus.ObjectManager", "InterfacesRemoved")?,
-            &connection,
-            None,
-        )
-        .await?;
+        let index = adapter_index(&adapter_path)
+            .with_context(|| format!("unexpected Bluetooth adapter path {}", adapter_path.as_str()))?;
 
-        // Devices BlueZ knows already, the ones not paired were seen within
-        // its TemporaryTimeout
-        let senders: Senders = Arc::default();
-        for (path, interfaces) in BluezObjectsProxy::new(&connection).await?.get_managed_objects().await? {
-            if let Some(props) = interfaces.get("org.bluez.Device1") {
-                update_sender(&senders, path, props, true);
-            }
-        }
+        let wake = Arc::new(make_eventfd()?);
 
-        let restore = match adapter_index(&adapter_path) {
-            Some(index) => match tokio::task::spawn_blocking(move || lower_scan(index)).await? {
+        let (monitor, restore) = tokio::task::spawn_blocking(move || -> Result<_> {
+            cleanup_stale_monitor(index);
+            let restore = match lower_adv_monitor_scan(index) {
                 Ok(before) => Some((index, before)),
                 Err(err) => {
-                    warn!("lower the Bluetooth scan timing: {err:#}");
+                    warn!("lower the Bluetooth advertisement monitor scan timing: {err:#}");
                     None
                 }
-            },
-            None => None,
+            };
+            let apple = APPLE.to_le_bytes();
+            let pattern = AdvPattern { ad_type: EIR_MANUFACTURER_DATA, offset: 0, value: &apple };
+            let monitor = match AdvMonitor::add(index, &[pattern]) {
+                Ok(monitor) => monitor,
+                Err(err) => {
+                    if let Some((idx, timing)) = restore {
+                        let _ = mgmt::set_adv_monitor_scan(idx, timing);
+                    }
+                    if err.downcast_ref::<BluetoothOff>().is_some() {
+                        return Err(err);
+                    }
+                    return Err(err).context("register kernel BLE advertisement monitor");
+                }
+            };
+            save_monitor_handle(index, monitor.handle());
+            Ok((monitor, restore))
+        })
+        .await??;
+
+        let senders: Senders = Arc::default();
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let thread_senders = senders.clone();
+        let thread_alive = alive.clone();
+        let thread_wake = wake.clone();
+        let worker = match std::thread::Builder::new()
+            .name("t2drop-ble-mon".into())
+            .spawn(move || run_monitor(monitor, thread_wake, thread_senders, thread_alive))
+        {
+            Ok(worker) => worker,
+            Err(err) => {
+                // `monitor` was moved into the closure and dropped on spawn failure.
+                clear_monitor_handle();
+                if let Some((idx, timing)) = restore {
+                    let _ = tokio::task::spawn_blocking(move || mgmt::set_adv_monitor_scan(idx, timing)).await;
+                }
+                return Err(err).context("spawn Bluetooth monitor thread");
+            }
         };
-        let adapter = Adapter1Proxy::builder(&connection).path(adapter_path.clone())?.build().await?;
-        let le = Value::from("le");
-        let duplicates = Value::from(true);
-        adapter
-            .set_discovery_filter(HashMap::from([("Transport", &le), ("DuplicateData", &duplicates)]))
-            .await
-            .context("Bluetooth discovery filter")?;
-        adapter.start_discovery().await.context("start Bluetooth discovery")?;
 
-        let s = senders.clone();
-        let changes = tokio::spawn(async move {
-            while let Some(Ok(msg)) = changes.next().await {
-                let Some(path) = msg.header().path().map(|p| OwnedObjectPath::from(p.to_owned())) else { continue };
-                if let Ok((interface, props, _)) =
-                    msg.body().deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
-                {
-                    if interface == "org.bluez.Device1" {
-                        update_sender(&s, path, &props, false);
-                    }
-                }
-            }
-        });
-        let s = senders.clone();
-        let added = tokio::spawn(async move {
-            while let Some(Ok(msg)) = added.next().await {
-                if let Ok((path, interfaces)) = msg
-                    .body()
-                    .deserialize::<(OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>)>()
-                {
-                    if let Some(props) = interfaces.get("org.bluez.Device1") {
-                        update_sender(&s, path, props, true);
-                    }
-                }
-            }
-        });
-        let s = senders.clone();
-        let removed = tokio::spawn(async move {
-            while let Some(Ok(msg)) = removed.next().await {
-                if let Ok((path, interfaces)) = msg.body().deserialize::<(OwnedObjectPath, Vec<String>)>() {
-                    if interfaces.iter().any(|i| i == "org.bluez.Device1") {
-                        s.lock().unwrap().remove(&path);
-                    }
-                }
-            }
-        });
-        debug!("scanning for AirDrop senders on {}", adapter_path.as_str());
-        Ok(Self { connection, adapter: adapter_path, restore, senders, tasks: vec![changes, added, removed] })
+        debug!("monitoring for AirDrop senders on hci{index}");
+        Ok(Self { senders, alive, wake, worker: Some(worker), restore })
     }
 
-    /// Whether an AirDrop sender is nearby.
-    pub fn sender_near(&self) -> bool {
-        let senders = self.senders.lock().unwrap();
-        senders.values().any(|s| !s.paired || s.last.elapsed() < PAIRED_LOST)
+    /// When an AirDrop sender was most recently seen, if within `SENDER_LOST`.
+    pub fn last_seen(&self) -> Option<Instant> {
+        let mut senders = self.senders.lock().unwrap();
+        senders.retain(|_, last| last.elapsed() < SENDER_LOST);
+        senders.values().copied().max()
     }
 
-    /// Whether the adapter still discovers, it stops when Bluetooth goes
-    /// off or the adapter goes away.
-    pub async fn alive(&self) -> bool {
-        let Ok(builder) = Adapter1Proxy::builder(&self.connection).path(self.adapter.clone()) else { return false };
-        let Ok(adapter) = builder.cache_properties(zbus::proxy::CacheProperties::No).build().await else {
-            return false;
-        };
-        adapter.discovering().await.unwrap_or(false) && !self.tasks.iter().any(|t| t.is_finished())
+    /// Whether the kernel advertisement monitor is still active.
+    pub fn alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
     }
 
-    pub async fn stop(self) {
-        for task in &self.tasks {
-            task.abort();
+    pub async fn stop(mut self) {
+        signal_eventfd(&self.wake);
+        if let Some(worker) = self.worker.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = worker.join();
+            })
+            .await;
         }
-        if let Ok(builder) = Adapter1Proxy::builder(&self.connection).path(self.adapter) {
-            if let Ok(adapter) = builder.build().await {
-                let _ = adapter.stop_discovery().await;
-            }
-        }
-        if let Some((index, timing)) = self.restore {
-            let r = tokio::task::spawn_blocking(move || mgmt::set_discovery_scan(index, timing)).await;
+        if let Some((index, timing)) = self.restore.take() {
+            let r = tokio::task::spawn_blocking(move || mgmt::set_adv_monitor_scan(index, timing)).await;
             if let Ok(Err(err)) = r {
-                warn!("set the Bluetooth scan timing back: {err:#}");
+                warn!("set the Bluetooth advertisement monitor scan timing back: {err:#}");
             }
         }
     }
+}
+
+impl Drop for BeaconScanner {
+    fn drop(&mut self) {
+        signal_eventfd(&self.wake);
+    }
+}
+
+fn run_monitor(monitor: AdvMonitor, wake: Arc<OwnedFd>, senders: Senders, alive: Arc<AtomicBool>) {
+    let mut buf = [0u8; 2048];
+    let mut fds = [
+        libc::pollfd { fd: monitor.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+    ];
+    'poll: loop {
+        fds[0].revents = 0;
+        fds[1].revents = 0;
+        // SAFETY: fds points to two valid pollfd entries.
+        let r = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if r < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if fds[1].revents != 0 {
+            break;
+        }
+        if fds[0].revents & libc::POLLIN != 0 {
+            loop {
+                match monitor.read_event(&mut buf) {
+                    Ok(Some(MonitorEvent::DeviceFound { addr, eir })) => {
+                        if eir_has_airdrop(eir) {
+                            senders.lock().unwrap().insert(addr, Instant::now());
+                        }
+                    }
+                    Ok(Some(MonitorEvent::Stopped)) => break 'poll,
+                    Ok(Some(MonitorEvent::Other)) => {}
+                    Ok(None) => break,
+                    Err(err) => {
+                        warn!("read Bluetooth advertisement monitor: {err}");
+                        break 'poll;
+                    }
+                }
+            }
+        }
+        if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            break;
+        }
+    }
+    alive.store(false, Ordering::Release);
+    if let Err(err) = monitor.close() {
+        debug!("remove advertisement monitor: {err:#}");
+    }
+    clear_monitor_handle();
 }
 
 /// A registered AirDrop advertisement, removed by `stop`.
 pub struct AirDropBeacon {
     connection: Connection,
     adapter: OwnedObjectPath,
+    /// Adapter index and the advertising interval to set back
+    restore: Option<(u16, AdvTiming)>,
 }
 
 impl AirDropBeacon {
     pub async fn start() -> Result<Self> {
         let connection = Connection::system().await.context("system bus")?;
         let adapter = le_adapter(&connection).await?;
-        connection.object_server().at(ADVERTISEMENT_PATH, Advertisement).await?;
-        LEAdvertisingManager1Proxy::builder(&connection)
-            .path(adapter.clone())?
-            .build()
-            .await?
-            .register_advertisement(&ObjectPath::try_from(ADVERTISEMENT_PATH)?, HashMap::new())
-            .await
-            .context("register AirDrop advertisement")?;
+        let restore = match adapter_index(&adapter) {
+            Some(index) => match tokio::task::spawn_blocking(move || speed_up_adv(index)).await? {
+                Ok(before) => Some((index, before)),
+                Err(err) => {
+                    warn!("speed up the Bluetooth advertising interval: {err:#}");
+                    None
+                }
+            },
+            None => None,
+        };
+        let register: Result<()> = async {
+            connection.object_server().at(ADVERTISEMENT_PATH, Advertisement).await?;
+            LEAdvertisingManager1Proxy::builder(&connection)
+                .path(adapter.clone())?
+                .build()
+                .await?
+                .register_advertisement(&ObjectPath::try_from(ADVERTISEMENT_PATH)?, HashMap::new())
+                .await
+                .context("register AirDrop advertisement")?;
+            Ok(())
+        }
+        .await;
+        if let Err(err) = register {
+            let _ = connection.object_server().remove::<Advertisement, _>(ADVERTISEMENT_PATH).await;
+            if let Some((index, timing)) = restore {
+                let _ = tokio::task::spawn_blocking(move || mgmt::set_adv_timing(index, timing)).await;
+            }
+            return Err(err);
+        }
         debug!("AirDrop advertisement on {}", adapter.as_str());
-        Ok(Self { connection, adapter })
+        Ok(Self { connection, adapter, restore })
     }
 
     pub async fn stop(self) {
@@ -358,6 +435,12 @@ impl AirDropBeacon {
             let _ = manager.unregister_advertisement(&path).await;
         }
         let _ = self.connection.object_server().remove::<Advertisement, _>(ADVERTISEMENT_PATH).await;
+        if let Some((index, timing)) = self.restore {
+            let r = tokio::task::spawn_blocking(move || mgmt::set_adv_timing(index, timing)).await;
+            if let Ok(Err(err)) = r {
+                warn!("set the Bluetooth advertising interval back: {err:#}");
+            }
+        }
     }
 }
 
@@ -376,12 +459,27 @@ mod tests {
     }
 
     #[test]
-    fn reads_apple_data_as_bluez_sends_it() {
-        // ManufacturerData is a{qv} with the data as ay in the variant
-        let inner: HashMap<u16, Value<'_>> = HashMap::from([(APPLE, Value::from(vec![0x05u8, 0x12]))]);
-        let value = OwnedValue::try_from(Value::from(inner)).unwrap();
-        let wire = zbus::zvariant::to_bytes(zbus::zvariant::serialized::Context::new_dbus(zbus::zvariant::LE, 0), &value).unwrap();
-        let back: OwnedValue = wire.deserialize().unwrap().0;
-        assert_eq!(apple_data(&back), Some(vec![0x05, 0x12]));
+    fn finds_airdrop_in_raw_eir() {
+        // Flags AD structure followed by Apple Manufacturer Specific Data containing AirDrop
+        let mut eir = vec![0x02, 0x01, 0x1a];
+        let mut apple = vec![0xff, 0x4c, 0x00, 0x10, 0x02, 0x0b, 0x1c];
+        apple.extend(AIRDROP);
+        eir.push(apple.len() as u8);
+        eir.extend(apple);
+        assert!(eir_has_airdrop(&eir));
+
+        // Non-Apple manufacturer data with 0x05 byte must not match
+        let other = [0x05, 0xff, 0x06, 0x00, 0x05, 0x01];
+        assert!(!eir_has_airdrop(&other));
+
+        // Truncated AD structure must fail cleanly
+        assert!(!eir_has_airdrop(&[0x20, 0xff, 0x4c, 0x00]));
+    }
+
+    #[test]
+    fn parses_monitor_state_file() {
+        assert_eq!(parse_monitor_state("0 3\n"), Some((0, 3)));
+        assert_eq!(parse_monitor_state("0 0\n"), None);
+        assert_eq!(parse_monitor_state("garbage"), None);
     }
 }

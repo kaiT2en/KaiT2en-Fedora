@@ -9,10 +9,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use futures_util::StreamExt;
 use log::{info, warn};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
+use zbus::zvariant::OwnedFd;
+use zbus::{Connection, proxy};
 
 use crate::bluetooth::{self, Visibility};
 use crate::config::Config;
@@ -25,6 +28,52 @@ use crate::receive::{self, Incoming, Outcome};
 const ASK_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the "open" button on a finished transfer stays usable.
 const OFFER_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[proxy(
+    interface = "org.freedesktop.login1.Manager",
+    default_service = "org.freedesktop.login1",
+    default_path = "/org/freedesktop/login1"
+)]
+trait LoginManager {
+    fn inhibit(&self, what: &str, who: &str, why: &str, mode: &str) -> zbus::Result<OwnedFd>;
+
+    #[zbus(signal)]
+    fn prepare_for_sleep(&self, start: bool) -> zbus::Result<()>;
+}
+
+async fn inhibit_sleep(manager: &LoginManagerProxy<'_>) -> Option<OwnedFd> {
+    match manager
+        .inhibit("sleep", "t2-airshare", "Pausing Bluetooth advertisements before sleep", "delay")
+        .await
+    {
+        Ok(fd) => Some(fd),
+        Err(err) => {
+            warn!("no sleep inhibitor: {err}");
+            None
+        }
+    }
+}
+
+async fn setup_sleep_monitor() -> Result<(LoginManagerProxy<'static>, PrepareForSleepStream, Option<OwnedFd>)> {
+    let connection = Connection::system().await.context("system bus")?;
+    let manager = LoginManagerProxy::new(&connection).await?;
+    let signals = manager.receive_prepare_for_sleep().await?;
+    let inhibitor = inhibit_sleep(&manager).await;
+    Ok((manager, signals, inhibitor))
+}
+
+async fn next_sleep_signal(signals: &mut Option<PrepareForSleepStream>) -> Option<bool> {
+    let stream = signals.as_mut()?;
+    loop {
+        let Some(signal) = stream.next().await else {
+            *signals = None;
+            return None;
+        };
+        if let Ok(args) = signal.args() {
+            return Some(*args.start());
+        }
+    }
+}
 
 pub async fn run(name: &str) -> Result<()> {
     let listener = TcpListener::bind(("0.0.0.0", 0)).await.context("listen")?;
@@ -49,6 +98,20 @@ pub async fn run(name: &str) -> Result<()> {
         }
     };
 
+    // Pause BLE advertisements across sleep so the controller does not time
+    // out updating advertising data on wake.
+    let (sleep_manager, mut sleep_signals, mut sleep_inhibitor) = if visibility.is_some() {
+        match setup_sleep_monitor().await {
+            Ok((manager, signals, inhibitor)) => (Some(manager), Some(signals), inhibitor),
+            Err(err) => {
+                warn!("no sleep monitor: {err:#}");
+                (None, None, None)
+            }
+        }
+    } else {
+        (None, None, None)
+    };
+
     let consent: receive::Consent = Arc::new(|incoming: Incoming| Box::pin(ask(incoming)));
     tokio::spawn(crate::airdrop::run(name.to_string()));
     let mut announce = tokio::time::interval(Duration::from_secs(10));
@@ -66,6 +129,31 @@ pub async fn run(name: &str) -> Result<()> {
             Some(paused) = pause.recv() => {
                 if let Some(visibility) = &mut visibility {
                     visibility.set_paused(paused).await;
+                }
+            }
+            event = next_sleep_signal(&mut sleep_signals), if sleep_signals.is_some() => {
+                match event {
+                    Some(true) => {
+                        if let Some(visibility) = &mut visibility {
+                            visibility.set_sleeping(true).await;
+                        }
+                        drop(sleep_inhibitor.take());
+                    }
+                    Some(false) => {
+                        if let Some(manager) = &sleep_manager {
+                            sleep_inhibitor = inhibit_sleep(manager).await;
+                        }
+                        if let Some(visibility) = &mut visibility {
+                            visibility.set_sleeping(false).await;
+                        }
+                    }
+                    None => {
+                        warn!("sleep monitor disconnected");
+                        drop(sleep_inhibitor.take());
+                        if let Some(visibility) = &mut visibility {
+                            visibility.set_sleeping(false).await;
+                        }
+                    }
                 }
             }
             _ = announce.tick() => {

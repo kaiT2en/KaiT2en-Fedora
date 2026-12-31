@@ -9,13 +9,13 @@
 //! agent asks its user and saves them with the user's rights.
 //!
 //! Receiving follows macOS 15: while an agent is registered and its
-//! session is active and unlocked, the service scans Bluetooth LE for the
-//! AirDrop advertisement of senders. It brings AWDL up and advertises the
-//! own AirDrop service while one is near, BlueZ forgets a sender 30 s after
-//! its last advertisement, and stops then unless a transfer goes on. Before sleep everything is taken down, after
-//! resume it comes back as needed. Without an agent the service exits
-//! after a minute without callers and is started again by D-Bus
-//! activation.
+//! session is active and unlocked, the service passively monitors
+//! Bluetooth LE for the AirDrop advertisement of senders. It brings AWDL
+//! up and advertises the own AirDrop service while one is near, forgets a
+//! sender 30 s after its last advertisement, and stops then unless a
+//! transfer goes on. Before sleep everything is taken down, after resume
+//! it comes back as needed. Without an agent the service exits after a
+//! minute without callers and is started again by D-Bus activation.
 
 use std::collections::HashSet;
 use std::ffi::CString;
@@ -34,7 +34,7 @@ use zbus::zvariant::{OwnedFd, OwnedObjectPath};
 use zbus::{Connection, fdo, interface, proxy};
 
 use crate::airdrop::{File, SendProgress};
-use crate::ble::{AirDropBeacon, BeaconScanner, BluetoothOff};
+use crate::ble::{AirDropBeacon, BeaconScanner, BluetoothOff, SENDER_LOST};
 use crate::logind;
 use crate::receive::{Ask, Handler};
 use crate::session::{ReceiverInfo, SendRequest, Session};
@@ -98,6 +98,8 @@ struct State {
     incoming: usize,
     /// Whether a sender was near at the last housekeeping
     sender_near: bool,
+    /// When an AirDrop sender was last heard over BLE or actively connected
+    last_sender_at: Option<Instant>,
     receivers: Vec<ReceiverInfo>,
     /// Since when AWDL is not needed
     idle_since: Option<Instant>,
@@ -133,6 +135,10 @@ pub struct Sender {
     beacon_starting: Arc<tokio::sync::Mutex<()>>,
     /// Whether the session advertises the own AirDrop service
     receiving: Arc<AtomicBool>,
+    /// Whether any caller is browsing or sending over AirDrop
+    browsing: Arc<AtomicBool>,
+    /// True while an incoming or outgoing AirDrop transfer is active
+    busy: Arc<AtomicBool>,
 }
 
 /// org.t2drop.Receiver1 on the same object as Sender1.
@@ -146,6 +152,8 @@ impl Sender {
             starting: Arc::default(),
             beacon_starting: Arc::default(),
             receiving: Arc::default(),
+            browsing: Arc::default(),
+            busy: Arc::default(),
         }
     }
 
@@ -158,6 +166,7 @@ impl Sender {
             info!("AirDrop agent {name} left");
             state.agent = None;
         }
+        self.browsing.store(!state.browsers.is_empty() || state.sending > 0, Ordering::Relaxed);
     }
 
     /// Starts the own AirDrop advertisement unless it runs already.
@@ -169,6 +178,16 @@ impl Sender {
         let beacon = AirDropBeacon::start().await?;
         self.state.lock().unwrap().beacon = Some(beacon);
         Ok(())
+    }
+
+    /// Stops the own AirDrop advertisement, serialized with `ensure_beacon` so
+    /// BlueZ registration and MGMT adv-interval restore never race.
+    async fn stop_beacon(&self) {
+        let _guard = self.beacon_starting.lock().await;
+        let beacon = self.state.lock().unwrap().beacon.take();
+        if let Some(beacon) = beacon {
+            beacon.stop().await;
+        }
     }
 
     /// Brings AWDL up unless it runs already.
@@ -188,12 +207,15 @@ impl Sender {
         let handle = tokio::runtime::Handle::current();
         let handler: Arc<dyn Handler> = Arc::new(AgentHandler {
             state: self.state.clone(),
+            busy: self.busy.clone(),
             connection: connection.clone(),
             handle: handle.clone(),
         });
         let receiving = self.receiving.clone();
+        let browsing = self.browsing.clone();
+        let busy = self.busy.clone();
         let session = tokio::task::spawn_blocking(move || {
-            Session::start(&primary_interface()?, handler, receiving, move |list| {
+            Session::start(&primary_interface()?, handler, receiving, browsing, busy, move |list| {
                 let pairs: Vec<(String, String)> = list.iter().map(|r| (r.id.clone(), r.name.clone())).collect();
                 state.lock().unwrap().receivers = list;
                 if let Some(conn) = connection.clone() {
@@ -226,7 +248,7 @@ impl Sender {
     async fn update_scanner(&self, wanted: bool) {
         let scanner = self.state.lock().unwrap().scanner.take();
         let scanner = match scanner {
-            Some(scanner) if wanted && scanner.alive().await => Some(scanner),
+            Some(scanner) if wanted && scanner.alive() => Some(scanner),
             Some(scanner) => {
                 scanner.stop().await;
                 None
@@ -259,33 +281,47 @@ impl Sender {
             return false;
         }
         let usable = self.agent_usable().await;
-        let (has_agent, uploading) = {
+        let (has_agent, uploading, incoming) = {
             let state = self.state.lock().unwrap();
-            (state.agent.is_some(), state.uploading > 0)
+            (state.agent.is_some(), state.uploading > 0, state.incoming > 0)
         };
-        self.update_scanner(has_agent && usable && !uploading).await;
+        self.busy.store(uploading || incoming, Ordering::Relaxed);
+        // Pause BLE scanning during both outgoing and incoming transfers so
+        // AWDL gets full use of the shared Broadcom radio.
+        self.update_scanner(has_agent && usable && !uploading && !incoming).await;
 
-        let (receive, want_beacon, want_awdl) = {
+        let (receive, browsing_or_sending, want_beacon, want_awdl) = {
             let mut state = self.state.lock().unwrap();
-            let sender_near = state.scanner.as_ref().is_some_and(BeaconScanner::sender_near);
+            if !has_agent || !usable {
+                state.last_sender_at = None;
+            } else {
+                if state.incoming > 0 {
+                    state.last_sender_at = Some(Instant::now());
+                }
+                if let Some(seen) = state.scanner.as_ref().and_then(BeaconScanner::last_seen) {
+                    state.last_sender_at = Some(state.last_sender_at.map_or(seen, |prev| prev.max(seen)));
+                }
+            }
+            let sender_near = state.last_sender_at.is_some_and(|t| t.elapsed() < SENDER_LOST);
             if sender_near != state.sender_near {
                 state.sender_near = sender_near;
                 info!("AirDrop sender {}", if sender_near { "nearby" } else { "gone" });
             }
-            let receive = state.agent.is_some() && (!state.listeners.is_empty() || sender_near);
+            let receive = state.agent.is_some() && (!state.listeners.is_empty() || sender_near || state.incoming > 0);
             let browsing_or_sending = !state.browsers.is_empty() || state.sending > 0;
             let want_beacon = browsing_or_sending && state.uploading == 0;
             let want_awdl = browsing_or_sending || receive || state.incoming > 0;
-            (receive, want_beacon, want_awdl)
+            (receive, browsing_or_sending, want_beacon, want_awdl)
         };
         self.receiving.store(receive, Ordering::Relaxed);
+        self.browsing.store(browsing_or_sending, Ordering::Relaxed);
 
         if want_beacon {
             if let Err(err) = self.ensure_beacon().await {
                 self.state.lock().unwrap().report(format!("AirDrop advertisement: {err:#}"));
             }
-        } else if let Some(beacon) = self.state.lock().unwrap().beacon.take() {
-            tokio::spawn(beacon.stop());
+        } else {
+            self.stop_beacon().await;
         }
 
         if want_awdl {
@@ -341,16 +377,17 @@ impl Sender {
     /// Takes the scanner, the advertisement and AWDL down. Transfers that
     /// go on fail, the senders see the error.
     async fn stop_all(&self) {
-        let (session, beacon, scanner) = {
+        let (session, scanner) = {
             let mut state = self.state.lock().unwrap();
             state.receivers.clear();
-            (state.session.take(), state.beacon.take(), state.scanner.take())
+            state.last_sender_at = None;
+            state.sender_near = false;
+            (state.session.take(), state.scanner.take())
         };
         self.receiving.store(false, Ordering::Relaxed);
+        self.browsing.store(false, Ordering::Relaxed);
         let _ = tokio::task::spawn_blocking(move || drop(session)).await;
-        if let Some(beacon) = beacon {
-            beacon.stop().await;
-        }
+        self.stop_beacon().await;
         if let Some(scanner) = scanner {
             scanner.stop().await;
         }
@@ -360,6 +397,7 @@ impl Sender {
 /// Asks the registered agent and hands it the received files.
 struct AgentHandler {
     state: Arc<Mutex<State>>,
+    busy: Arc<AtomicBool>,
     connection: Option<Connection>,
     handle: tokio::runtime::Handle,
 }
@@ -422,6 +460,7 @@ impl Handler for AgentHandler {
         } else {
             state.incoming = state.incoming.saturating_sub(1);
         }
+        self.busy.store(state.incoming > 0 || state.uploading > 0, Ordering::Relaxed);
     }
 }
 
@@ -469,18 +508,36 @@ fn failed(err: anyhow::Error) -> Error {
     }
 }
 
+/// Decrements `state.sending` and updates `browsing` even if a D-Bus `send()`
+/// call is cancelled mid-flight.
+struct SendGuard {
+    state: Arc<Mutex<State>>,
+    browsing: Arc<AtomicBool>,
+}
+
+impl Drop for SendGuard {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap();
+        state.sending = state.sending.saturating_sub(1);
+        self.browsing.store(!state.browsers.is_empty() || state.sending > 0, Ordering::Relaxed);
+    }
+}
+
 #[interface(name = "org.t2drop.Sender1")]
 impl Sender {
     /// Starts looking for AirDrop receivers until StopBrowse or until the
     /// caller leaves the bus.
     async fn browse(&self, #[zbus(header)] header: Header<'_>) -> Result<(), Error> {
         self.state.lock().unwrap().browsers.insert(sender_of(&header));
+        self.browsing.store(true, Ordering::Relaxed);
         self.ensure_beacon().await.map_err(failed)?;
         self.ensure_session().await.map_err(failed)
     }
 
     async fn stop_browse(&self, #[zbus(header)] header: Header<'_>) {
-        self.state.lock().unwrap().browsers.remove(&sender_of(&header));
+        let mut state = self.state.lock().unwrap();
+        state.browsers.remove(&sender_of(&header));
+        self.browsing.store(!state.browsers.is_empty() || state.sending > 0, Ordering::Relaxed);
     }
 
     /// The receivers found so far as (id, name).
@@ -513,13 +570,16 @@ impl Sender {
         let handle = tokio::runtime::Handle::current();
         let progress_id = id.clone();
         let progress_state = self.state.clone();
+        let progress_busy = self.busy.clone();
         std::thread::spawn(move || {
             let mut accepted = false;
             while let Ok(p) = progress_rx.recv() {
                 let (sent, total) = match p {
                     SendProgress::Accepted => {
                         if !accepted {
-                            progress_state.lock().unwrap().uploading += 1;
+                            let mut s = progress_state.lock().unwrap();
+                            s.uploading += 1;
+                            progress_busy.store(true, Ordering::Relaxed);
                         }
                         accepted = true;
                         (0, 0)
@@ -529,17 +589,20 @@ impl Sender {
                 let _ = handle.block_on(Self::send_progress(&emitter, &progress_id, accepted, sent, total));
             }
             if accepted {
-                progress_state.lock().unwrap().uploading -= 1;
+                let mut s = progress_state.lock().unwrap();
+                s.uploading -= 1;
+                progress_busy.store(s.incoming > 0 || s.uploading > 0, Ordering::Relaxed);
             }
         });
-        {
+        let _send_guard = {
             let mut state = self.state.lock().unwrap();
             let session = state.session.as_ref().ok_or_else(|| Error::Failed("not browsing".into()))?;
             session.send(SendRequest { id, sender: sender_name, files, reply, progress }).map_err(failed)?;
             state.sending += 1;
-        }
+            self.browsing.store(true, Ordering::Relaxed);
+            SendGuard { state: self.state.clone(), browsing: self.browsing.clone() }
+        };
         let r = tokio::task::spawn_blocking(move || result.recv()).await;
-        self.state.lock().unwrap().sending -= 1;
         match r {
             Ok(Ok(Ok(()))) => Ok(()),
             Ok(Ok(Err(err))) => Err(failed(err)),
@@ -744,5 +807,17 @@ mod tests {
         let delays: Vec<u64> = (1..=10).map(|n| awdl_retry_delay(n).as_secs()).collect();
         assert_eq!(delays, [2, 4, 8, 16, 32, 64, 128, 256, 300, 300]);
         assert_eq!(awdl_retry_delay(u32::MAX), AWDL_RETRY_MAX);
+    }
+
+    #[test]
+    fn send_guard_clears_sending_and_browsing_on_drop() {
+        let state = Arc::new(Mutex::new(State::default()));
+        let browsing = Arc::new(AtomicBool::new(true));
+        state.lock().unwrap().sending = 1;
+        {
+            let _guard = SendGuard { state: state.clone(), browsing: browsing.clone() };
+        }
+        assert_eq!(state.lock().unwrap().sending, 0);
+        assert!(!browsing.load(Ordering::Relaxed));
     }
 }
