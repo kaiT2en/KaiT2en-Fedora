@@ -49,15 +49,15 @@ static int t2audio_probe(struct pci_dev *dev, const struct pci_device_id *id)
 {
 	struct t2audio_device *t2audio = NULL;
 	struct t2audio_subdevice *sdev = NULL;
-	int status = 0;
+	int status;
 	u32 cfg;
 
-	if (pci_enable_device(dev))
-		return -ENODEV;
-	if (pci_request_regions(dev, KBUILD_MODNAME)) {
-		status = -ENODEV;
+	status = pci_enable_device(dev);
+	if (status)
+		return status;
+	status = pci_request_regions(dev, KBUILD_MODNAME);
+	if (status)
 		goto fail;
-	}
 	pci_set_master(dev);
 
 	t2audio = kzalloc_obj(*t2audio);
@@ -112,16 +112,19 @@ static int t2audio_probe(struct pci_dev *dev, const struct pci_device_id *id)
 	if (IS_ERR_OR_NULL(t2audio->reg_mem_bs) ||
 	    IS_ERR_OR_NULL(t2audio->reg_mem_cfg)) {
 		dev_err(&dev->dev, "failed to map BARs\n");
+		status = -ENOMEM;
 		goto fail;
 	}
 
-	if (t2audio_bce_init(t2audio)) {
+	status = t2audio_bce_init(t2audio);
+	if (status) {
 		dev_err(&dev->dev, "failed to create the bridge queues\n");
 		goto fail;
 	}
 
-	if (snd_card_new(t2audio->dev, t2audio_alsa_index, t2audio_alsa_id,
-			 THIS_MODULE, 0, &t2audio->card)) {
+	status = snd_card_new(t2audio->dev, t2audio_alsa_index, t2audio_alsa_id,
+			      THIS_MODULE, 0, &t2audio->card);
+	if (status) {
 		dev_err(&dev->dev, "failed to create the ALSA card\n");
 		goto fail;
 	}
@@ -132,12 +135,14 @@ static int t2audio_probe(struct pci_dev *dev, const struct pci_device_id *id)
 	/* PCM devices without a fixed number in t2audio_alsa_id_mappings */
 	t2audio->next_alsa_id = 100;
 
-	if (t2audio_init_cmd(t2audio)) {
+	status = t2audio_init_cmd(t2audio);
+	if (status) {
 		dev_err(&dev->dev, "failed to enumerate the audio devices\n");
 		goto fail_snd;
 	}
 
-	if (t2audio_init_bs(t2audio)) {
+	status = t2audio_init_bs(t2audio);
+	if (status) {
 		dev_err(&dev->dev, "failed to map the BufferStruct\n");
 		goto fail_snd;
 	}
@@ -155,7 +160,8 @@ static int t2audio_probe(struct pci_dev *dev, const struct pci_device_id *id)
 		goto fail_snd;
 	}
 
-	if (snd_card_register(t2audio->card)) {
+	status = snd_card_register(t2audio->card);
+	if (status) {
 		dev_err(&dev->dev, "failed to register the ALSA card\n");
 		goto fail_snd;
 	}
@@ -204,8 +210,6 @@ fail:
 	pci_release_regions(dev);
 	pci_disable_device(dev);
 
-	if (!status)
-		status = -EINVAL;
 	return status;
 }
 
