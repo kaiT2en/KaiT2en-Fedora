@@ -744,10 +744,18 @@ static int bce_vhci_add_endpoint(struct usb_hcd *hcd, struct usb_device *udev,
 	status = bce_vhci_create_transfer_queue(vhci, q, endp, devid, dir);
 	if (status)
 		return status;
-	endp->hcpriv = q;
 	vdev->tq_mask |= BIT(endp_index);
 
-	bce_vhci_cmd_endpoint_create(&vhci->cq, devid, &endp->desc);
+	status = bce_vhci_cmd_endpoint_create(&vhci->cq, devid, &endp->desc);
+	if (status) {
+		pr_err("port %u: failed to create endpoint %02x: %d\n",
+		       udev->portnum, endp->desc.bEndpointAddress, status);
+		vdev->tq_mask &= ~BIT(endp_index);
+		flush_work(&vhci->w_fw_events);
+		bce_vhci_destroy_transfer_queue(vhci, q);
+		return status;
+	}
+	endp->hcpriv = q;
 	return 0;
 }
 
