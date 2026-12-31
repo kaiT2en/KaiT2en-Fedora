@@ -275,8 +275,7 @@ static int bce_vhci_hub_control(struct usb_hcd *hcd, u16 type_req, u16 wValue,
 	bool reset_resume;
 	bool change_pending;
 
-	if (type_req == GetHubDescriptor &&
-	    wLength >= sizeof(struct usb_hub_descriptor)) {
+	if (type_req == GetHubDescriptor) {
 		hd = (struct usb_hub_descriptor *)buf;
 		memset(hd, 0, sizeof(*hd));
 		hd->bDescLength = sizeof(struct usb_hub_descriptor);
@@ -300,6 +299,9 @@ static int bce_vhci_hub_control(struct usb_hcd *hcd, u16 type_req, u16 wValue,
 		hs->wHubStatus = 0;
 		hs->wHubChange = 0;
 		return 0;
+	} else if (!wIndex || wIndex > vhci->port_count) {
+		/* all other requests are for a port */
+		return -EPIPE;
 	} else if (type_req == GetPortStatus && wLength >= 4 /* usb 2.0 */) {
 		ps = (struct usb_port_status *)buf;
 		ps->wPortStatus = 0;
@@ -308,10 +310,8 @@ static int bce_vhci_hub_control(struct usb_hcd *hcd, u16 type_req, u16 wValue,
 		if (vhci->port_power_mask & BIT(wIndex))
 			ps->wPortStatus |= USB_PORT_STAT_POWER;
 
-		change_pending =
-			wIndex && wIndex < ARRAY_SIZE(vhci->port_to_device) &&
-			test_and_clear_bit(wIndex - 1,
-					   &vhci->port_change_pending);
+		change_pending = test_and_clear_bit(wIndex - 1,
+						    &vhci->port_change_pending);
 
 		if (!(bce_vhci_port_mask & BIT(wIndex)))
 			return 0;
@@ -337,7 +337,6 @@ static int bce_vhci_hub_control(struct usb_hcd *hcd, u16 type_req, u16 wValue,
 		 * credits do survive sleep.
 		 */
 		reset_resume =
-			wIndex <= BITS_PER_LONG &&
 			test_bit(wIndex - 1, &vhci->stateful_reset_ports);
 
 		if ((port_status & BCE_VHCI_PORT_STATUS_ENABLED) &&
@@ -373,9 +372,7 @@ static int bce_vhci_hub_control(struct usb_hcd *hcd, u16 type_req, u16 wValue,
 		}
 		if (wValue == USB_PORT_FEAT_RESET) {
 			pr_debug("hub SetPortFeature RESET port=%u\n", wIndex);
-			if (wIndex <= BITS_PER_LONG)
-				clear_bit(wIndex - 1,
-					  &vhci->stateful_reset_ports);
+			clear_bit(wIndex - 1, &vhci->stateful_reset_ports);
 			return bce_vhci_reset_device(vhci, wIndex, wValue);
 		}
 		if (wValue == USB_PORT_FEAT_SUSPEND) {
@@ -419,10 +416,9 @@ static int bce_vhci_hub_control(struct usb_hcd *hcd, u16 type_req, u16 wValue,
 			return status;
 		}
 	}
-	pr_err("%s unhandled request: %x %i %i [bufl=%i]\n", __func__, type_req,
-	       wValue, wIndex, wLength);
-	dump_stack();
-	return -EIO;
+	pr_debug("unsupported hub request %x value %x index %x\n", type_req,
+		 wValue, wIndex);
+	return -EPIPE;
 }
 
 static int bce_vhci_enable_device(struct usb_hcd *hcd, struct usb_device *udev)
