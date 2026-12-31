@@ -56,12 +56,13 @@ void bce_vhci_message_queue_destroy(struct bce_vhci *vhci,
 {
 	if (!q->cq)
 		return;
+	apple_bce_sq_destroy(q->sq);
+	apple_bce_cq_destroy(q->cq);
+	/* the T2 needs the buffer until here */
 	dma_free_coherent(apple_bce_dma_device(vhci->bce),
 			  sizeof(struct bce_vhci_message) *
 				  VHCI_EVENT_QUEUE_EL_COUNT,
 			  q->data, q->dma_addr);
-	apple_bce_sq_destroy(q->sq);
-	apple_bce_cq_destroy(q->cq);
 }
 
 void bce_vhci_message_queue_write(struct bce_vhci_message_queue *q,
@@ -127,11 +128,12 @@ void bce_vhci_event_queue_destroy(struct bce_vhci *vhci,
 {
 	if (!q->sq)
 		return;
+	apple_bce_sq_destroy(q->sq);
+	/* the T2 needs the buffer until here */
 	dma_free_coherent(apple_bce_dma_device(vhci->bce),
 			  sizeof(struct bce_vhci_message) *
 				  VHCI_EVENT_QUEUE_EL_COUNT,
 			  q->data, q->dma_addr);
-	apple_bce_sq_destroy(q->sq);
 }
 
 static void bce_vhci_event_queue_completion(struct apple_bce_sq *sq)
