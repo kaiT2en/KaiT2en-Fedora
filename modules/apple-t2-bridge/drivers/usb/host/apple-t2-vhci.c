@@ -497,72 +497,29 @@ static void bce_vhci_teardown_device(struct bce_vhci *vhci, int port)
 	}
 	vhci->port_to_device[port] = 0;
 	bce_vhci_cmd_device_destroy(&vhci->cq, devid);
+	kfree(dev);
 }
 
 static void bce_vhci_free_device(struct usb_hcd *hcd, struct usb_device *udev)
 {
 	struct bce_vhci *vhci = bce_vhci_from_hcd(hcd);
-	bce_vhci_device_t devid;
-	struct bce_vhci_device *dev;
 
 	pr_debug("free_device port=%u\n", udev->portnum);
 	if (!vhci->port_to_device[udev->portnum])
 		return;
-	devid = vhci->port_to_device[udev->portnum];
-	dev = vhci->devices[devid];
 	bce_vhci_teardown_device(vhci, udev->portnum);
 	if (udev->portnum <= BITS_PER_LONG)
 		clear_bit(udev->portnum - 1, &vhci->stateful_reset_ports);
-	kfree(dev);
 }
 
 static int bce_vhci_reset_device(struct bce_vhci *vhci, int index, u16 timeout)
 {
-	struct bce_vhci_device *dev = NULL;
-	bce_vhci_device_t devid;
-	int i;
-	int status;
-	enum dma_data_direction dir;
-
 	pr_debug("reset_device port=%d\n", index);
 
-	devid = vhci->port_to_device[index];
-	if (devid) {
-		dev = vhci->devices[devid];
+	/* usbcore creates the device and its endpoints again after the reset */
+	if (vhci->port_to_device[index])
 		bce_vhci_teardown_device(vhci, index);
-	}
-	status = bce_vhci_cmd_port_reset(&vhci->cq, (u8)index, timeout);
-
-	if (dev) {
-		status = bce_vhci_cmd_device_create(&vhci->cq, index, &devid);
-		if (status)
-			return status;
-		if (devid >= ARRAY_SIZE(vhci->devices))
-			return -EIO;
-		vhci->devices[devid] = dev;
-		vhci->port_to_device[index] = devid;
-
-		for (i = 0; i < 32; i++) {
-			if (dev->tq_mask & BIT(i)) {
-				dir = usb_endpoint_dir_in(
-					      &dev->tq[i].endp->desc) ?
-					      DMA_FROM_DEVICE :
-					      DMA_TO_DEVICE;
-				if (i == 0)
-					dir = DMA_BIDIRECTIONAL;
-				bce_vhci_create_transfer_queue(vhci,
-							       &dev->tq[i],
-							       dev->tq[i].endp,
-							       devid, dir);
-				dev->tq[i].endp->hcpriv = &dev->tq[i];
-				bce_vhci_cmd_endpoint_create(
-					&vhci->cq, devid,
-					&dev->tq[i].endp->desc);
-			}
-		}
-	}
-
-	return status;
+	return bce_vhci_cmd_port_reset(&vhci->cq, (u8)index, timeout);
 }
 
 static int bce_vhci_check_bandwidth(struct usb_hcd *hcd,
