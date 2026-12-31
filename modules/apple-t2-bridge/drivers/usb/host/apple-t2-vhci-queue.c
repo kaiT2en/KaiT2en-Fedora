@@ -285,10 +285,6 @@ static int __bce_vhci_command_queue_execute(struct bce_vhci_command_queue *cq,
 
 		if (!wait_for_completion_timeout(&c->completion, 1000)) {
 			pr_err("Possible desync, cmd cancel timed out\n");
-
-			spin_lock(&cq->completion_lock);
-			c->result = NULL;
-			spin_unlock(&cq->completion_lock);
 			return -ETIMEDOUT;
 		}
 		if ((res->cmd & ~0x8000) == creq.cmd)
@@ -315,6 +311,10 @@ int bce_vhci_command_queue_execute(struct bce_vhci_command_queue *cq,
 
 	mutex_lock(&cq->mutex);
 	status = __bce_vhci_command_queue_execute(cq, req, res, timeout);
+	/* ignore late replies */
+	spin_lock(&cq->completion_lock);
+	cq->completion.result = NULL;
+	spin_unlock(&cq->completion_lock);
 	mutex_unlock(&cq->mutex);
 	return status;
 }
