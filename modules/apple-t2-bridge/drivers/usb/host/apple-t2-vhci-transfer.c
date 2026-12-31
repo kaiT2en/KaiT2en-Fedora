@@ -585,11 +585,9 @@ int bce_vhci_transfer_queue_resume(struct bce_vhci_transfer_queue *q,
 	return ret;
 }
 
-static void bce_vhci_transfer_queue_reset_w(struct work_struct *work)
+static void bce_vhci_transfer_queue_reset(struct bce_vhci_transfer_queue *q)
 {
 	unsigned long flags;
-	struct bce_vhci_transfer_queue *q =
-		container_of(work, struct bce_vhci_transfer_queue, w_reset);
 
 	mutex_lock(&q->pause_lock);
 	spin_lock_irqsave(&q->urb_lock, flags);
@@ -632,6 +630,14 @@ static void bce_vhci_transfer_queue_reset_w(struct work_struct *work)
 		q->remaining_active_requests);
 }
 
+static void bce_vhci_transfer_queue_reset_w(struct work_struct *work)
+{
+	struct bce_vhci_transfer_queue *q =
+		container_of(work, struct bce_vhci_transfer_queue, w_reset);
+
+	bce_vhci_transfer_queue_reset(q);
+}
+
 static void bce_vhci_transfer_queue_cancel_w(struct work_struct *work)
 {
 	unsigned long flags;
@@ -640,7 +646,7 @@ static void bce_vhci_transfer_queue_cancel_w(struct work_struct *work)
 	struct bce_vhci_urb *vurb;
 	struct urb *urb;
 	int status;
-	bool was_active;
+	bool was_active, reset;
 
 	for (;;) {
 		spin_lock_irqsave(&q->urb_lock, flags);
@@ -655,6 +661,8 @@ static void bce_vhci_transfer_queue_cancel_w(struct work_struct *work)
 		urb = vurb->urb;
 		status = vurb->cancel_status;
 		was_active = vurb->cancel_was_active;
+		/* the T2 only drops a started control transfer on a reset */
+		reset = was_active && bce_vhci_transfer_queue_is_ep0(q);
 		spin_unlock_irqrestore(&q->urb_lock, flags);
 
 		/* Endpoint pause talks to bridgeOS and may sleep. */
@@ -666,11 +674,17 @@ static void bce_vhci_transfer_queue_cancel_w(struct work_struct *work)
 		spin_lock_irqsave(&q->urb_lock, flags);
 		if (was_active)
 			++q->remaining_active_requests;
+		if (reset) {
+			q->active = false;
+			q->stalled = true;
+		}
 		usb_hcd_unlink_urb_from_ep(q->vhci->hcd, urb);
 		urb->hcpriv = NULL;
 		spin_unlock_irqrestore(&q->urb_lock, flags);
 
-		if (was_active)
+		if (reset)
+			bce_vhci_transfer_queue_reset(q);
+		else if (was_active)
 			bce_vhci_transfer_queue_resume(
 				q, BCE_VHCI_PAUSE_INTERNAL_WQ);
 
