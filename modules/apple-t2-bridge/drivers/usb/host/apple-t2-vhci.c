@@ -96,6 +96,8 @@ static int bce_vhci_create(struct device *dev, struct bce_vhci *vhci)
 
 fail_hcd:
 	bce_vhci_destroy_event_queues(vhci);
+	/* the event handlers need the HCD until here */
+	usb_put_hcd(vhci->hcd);
 fail_eq:
 	bce_vhci_destroy_message_queues(vhci);
 fail_mq:
@@ -111,6 +113,8 @@ static void bce_vhci_destroy(struct bce_vhci *vhci)
 {
 	bce_vhci_remove_hcd(vhci);
 	bce_vhci_destroy_event_queues(vhci);
+	/* the event handlers need the HCD until here */
+	usb_put_hcd(vhci->hcd);
 	bce_vhci_destroy_message_queues(vhci);
 	destroy_workqueue(vhci->tq_state_wq);
 	vhci->tq_state_wq = NULL;
