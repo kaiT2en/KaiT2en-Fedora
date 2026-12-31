@@ -52,10 +52,10 @@ static int t2audio_probe(struct pci_dev *dev, const struct pci_device_id *id)
 	int status;
 	u32 cfg;
 
-	status = pci_enable_device(dev);
+	status = pcim_enable_device(dev);
 	if (status)
 		return status;
-	status = pci_request_regions(dev, KBUILD_MODNAME);
+	status = pcim_request_all_regions(dev, KBUILD_MODNAME);
 	if (status)
 		goto fail;
 	pci_set_master(dev);
@@ -203,9 +203,6 @@ fail:
 		kfree(t2audio);
 	}
 
-	pci_release_regions(dev);
-	pci_disable_device(dev);
-
 	return status;
 }
 
@@ -231,9 +228,6 @@ static void t2audio_remove(struct pci_dev *dev)
 	t2audio_bce_exit(t2audio);
 	pci_iounmap(dev, t2audio->reg_mem_bs);
 	pci_iounmap(dev, t2audio->reg_mem_cfg);
-	pci_free_irq_vectors(dev);
-	pci_release_regions(dev);
-	pci_disable_device(dev);
 	kfree(t2audio);
 }
 
