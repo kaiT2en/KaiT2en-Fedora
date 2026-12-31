@@ -104,8 +104,6 @@ fail_mq:
 	destroy_workqueue(vhci->tq_state_wq);
 	vhci->tq_state_wq = NULL;
 fail_wq:
-	if (!status)
-		status = -EINVAL;
 	return status;
 }
 
