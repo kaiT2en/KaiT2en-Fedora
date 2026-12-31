@@ -894,6 +894,7 @@ static int bce_vhci_create_event_queues(struct bce_vhci *vhci)
 
 static void bce_vhci_destroy_event_queues(struct bce_vhci *vhci)
 {
+	disable_work_sync(&vhci->w_fw_events);
 	bce_vhci_event_queue_destroy(vhci, &vhci->ev_commands);
 	bce_vhci_event_queue_destroy(vhci, &vhci->ev_system);
 	bce_vhci_event_queue_destroy(vhci, &vhci->ev_isochronous);
