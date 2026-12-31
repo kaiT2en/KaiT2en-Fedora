@@ -43,7 +43,7 @@ static void t2audio_free_dev(struct t2audio_subdevice *sdev);
 static void t2audio_reset_stream(struct t2audio_stream *stream);
 static void t2audio_reset_streams(struct t2audio_device *a);
 static void t2audio_resume_work(struct work_struct *ws);
-static int t2audio_debugfs_init(struct t2audio_device *a);
+static void t2audio_debugfs_init(struct t2audio_device *a);
 
 static int t2audio_probe(struct pci_dev *dev, const struct pci_device_id *id)
 {
@@ -147,11 +147,7 @@ static int t2audio_probe(struct pci_dev *dev, const struct pci_device_id *id)
 		goto fail_snd;
 	}
 
-	status = t2audio_debugfs_init(t2audio);
-	if (status) {
-		dev_err(&dev->dev, "failed to create debugfs: %d\n", status);
-		goto fail_snd;
-	}
+	t2audio_debugfs_init(t2audio);
 
 	status = t2audio_cmd_set_remote_access(t2audio,
 					       T2AUDIO_REMOTE_ACCESS_ON);
@@ -862,28 +858,11 @@ static const struct file_operations t2audio_debugfs_buffer_struct_fops = {
 	.llseek = default_llseek,
 };
 
-static int t2audio_debugfs_init(struct t2audio_device *a)
+static void t2audio_debugfs_init(struct t2audio_device *a)
 {
-	struct dentry *file;
-	int status;
-
 	a->debugfs_dir = debugfs_create_dir(KBUILD_MODNAME, NULL);
-	if (IS_ERR_OR_NULL(a->debugfs_dir)) {
-		status = a->debugfs_dir ? PTR_ERR(a->debugfs_dir) : -ENOMEM;
-		a->debugfs_dir = NULL;
-		return status;
-	}
-
-	file = debugfs_create_file("buffer_struct", 0400, a->debugfs_dir, a,
-				   &t2audio_debugfs_buffer_struct_fops);
-	if (IS_ERR_OR_NULL(file)) {
-		status = file ? PTR_ERR(file) : -ENOMEM;
-		debugfs_remove_recursive(a->debugfs_dir);
-		a->debugfs_dir = NULL;
-		return status;
-	}
-
-	return 0;
+	debugfs_create_file("buffer_struct", 0400, a->debugfs_dir, a,
+			    &t2audio_debugfs_buffer_struct_fops);
 }
 
 static void t2audio_init_bs_stream(struct t2audio_device *a,
