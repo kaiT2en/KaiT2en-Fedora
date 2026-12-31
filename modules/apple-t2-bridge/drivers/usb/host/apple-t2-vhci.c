@@ -779,6 +779,26 @@ static int bce_vhci_drop_endpoint(struct usb_hcd *hcd, struct usb_device *udev,
 	return 0;
 }
 
+static void bce_vhci_reset_bandwidth(struct usb_hcd *hcd,
+				     struct usb_device *udev)
+{
+	struct bce_vhci *vhci = bce_vhci_from_hcd(hcd);
+	bce_vhci_device_t devid = vhci->port_to_device[udev->portnum];
+	struct bce_vhci_device *vdev = vhci->devices[devid];
+	struct usb_host_endpoint *endp;
+	int i;
+
+	if (!vdev)
+		return;
+
+	/* drop the endpoints that were added before the failure */
+	for (i = 1; i < 32; i++) {
+		endp = i < 16 ? udev->ep_out[i] : udev->ep_in[i - 16];
+		if ((vdev->tq_mask & BIT(i)) && vdev->tq[i].endp != endp)
+			bce_vhci_drop_endpoint(hcd, udev, vdev->tq[i].endp);
+	}
+}
+
 static int bce_vhci_create_message_queues(struct bce_vhci *vhci)
 {
 	if (bce_vhci_message_queue_create(vhci, &vhci->msg_commands,
@@ -1095,6 +1115,7 @@ static const struct hc_driver bce_vhci_driver = {
 	.drop_endpoint = bce_vhci_drop_endpoint,
 	.endpoint_reset = bce_vhci_endpoint_reset,
 	.check_bandwidth = bce_vhci_check_bandwidth,
+	.reset_bandwidth = bce_vhci_reset_bandwidth,
 	.get_frame_number = bce_vhci_get_frame_number,
 	.bus_suspend = bce_vhci_bus_suspend,
 	.bus_resume = bce_vhci_bus_resume
