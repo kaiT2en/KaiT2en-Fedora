@@ -379,6 +379,7 @@ static void bce_vhci_transfer_queue_completion(struct apple_bce_sq *sq)
 			if (is_sq_out &&
 			    atomic_dec_if_positive(&q->sq_out_pending) == 0)
 				wake_up(&q->sq_out_wait_queue);
+			apple_bce_sq_complete(sq);
 			continue;
 		}
 		urb = list_first_entry(&q->endp->urb_list, struct urb,
