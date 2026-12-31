@@ -1225,7 +1225,8 @@ static int bce_vhci_urb_control_check_status(struct bce_vhci_urb *urb)
 {
 	struct bce_vhci_transfer_queue *q = urb->q;
 
-	if (urb->received_status == 0)
+	/* the cancel work completes a cancelled URB */
+	if (urb->received_status == 0 || urb->state == BCE_VHCI_URB_CANCELLED)
 		return 0;
 	if (urb->state == BCE_VHCI_URB_DATA_TRANSFER_COMPLETE ||
 	    (urb->received_status != BCE_VHCI_SUCCESS &&
