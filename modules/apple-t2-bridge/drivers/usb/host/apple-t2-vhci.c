@@ -261,6 +261,9 @@ static int bce_vhci_hub_status_data(struct usb_hcd *hcd, char *buf)
 }
 
 static int bce_vhci_reset_device(struct bce_vhci *vhci, int index, u16 timeout);
+static void bce_vhci_teardown_device(struct bce_vhci *vhci, int port);
+static int bce_vhci_add_endpoint(struct usb_hcd *hcd, struct usb_device *udev,
+				 struct usb_host_endpoint *endp);
 
 static int bce_vhci_hub_control(struct usb_hcd *hcd, u16 type_req, u16 wValue,
 				u16 wIndex, char *buf, u16 wLength)
@@ -426,6 +429,7 @@ static int bce_vhci_enable_device(struct usb_hcd *hcd, struct usb_device *udev)
 	struct bce_vhci *vhci = bce_vhci_from_hcd(hcd);
 	struct bce_vhci_device *vdev;
 	bce_vhci_device_t devid;
+	int status;
 
 	pr_debug("enable_device port=%u\n", udev->portnum);
 
@@ -448,13 +452,10 @@ static int bce_vhci_enable_device(struct usb_hcd *hcd, struct usb_device *udev)
 	vhci->port_to_device[udev->portnum] = devid;
 	vhci->devices[devid] = vdev;
 
-	bce_vhci_create_transfer_queue(vhci, &vdev->tq[0], &udev->ep0, devid,
-				       DMA_BIDIRECTIONAL);
-	udev->ep0.hcpriv = &vdev->tq[0];
-	vdev->tq_mask |= BIT(0);
-
-	bce_vhci_cmd_endpoint_create(&vhci->cq, devid, &udev->ep0.desc);
-	return 0;
+	status = bce_vhci_add_endpoint(hcd, udev, &udev->ep0);
+	if (status)
+		bce_vhci_teardown_device(vhci, udev->portnum);
+	return status;
 }
 
 static int bce_vhci_address_device(struct usb_hcd *hcd, struct usb_device *udev,
@@ -716,6 +717,9 @@ static int bce_vhci_add_endpoint(struct usb_hcd *hcd, struct usb_device *udev,
 	struct bce_vhci *vhci = bce_vhci_from_hcd(hcd);
 	bce_vhci_device_t devid = vhci->port_to_device[udev->portnum];
 	struct bce_vhci_device *vdev = vhci->devices[devid];
+	struct bce_vhci_transfer_queue *q;
+	enum dma_data_direction dir;
+	int status;
 
 	pr_debug("add_endpoint port=%u dev=%u ep_index=%u\n", udev->portnum,
 		 devid, endp_index);
@@ -724,16 +728,23 @@ static int bce_vhci_add_endpoint(struct usb_hcd *hcd, struct usb_device *udev,
 		return 0;
 	if (!vdev)
 		return -ENODEV;
+	q = &vdev->tq[endp_index];
 	if (vdev->tq_mask & BIT(endp_index)) {
-		endp->hcpriv = &vdev->tq[endp_index];
+		endp->hcpriv = q;
 		return 0;
 	}
 
-	bce_vhci_create_transfer_queue(vhci, &vdev->tq[endp_index], endp, devid,
-				       usb_endpoint_dir_in(&endp->desc) ?
-					       DMA_FROM_DEVICE :
-					       DMA_TO_DEVICE);
-	endp->hcpriv = &vdev->tq[endp_index];
+	if (usb_endpoint_xfer_control(&endp->desc))
+		dir = DMA_BIDIRECTIONAL;
+	else if (usb_endpoint_dir_in(&endp->desc))
+		dir = DMA_FROM_DEVICE;
+	else
+		dir = DMA_TO_DEVICE;
+
+	status = bce_vhci_create_transfer_queue(vhci, q, endp, devid, dir);
+	if (status)
+		return status;
+	endp->hcpriv = q;
 	vdev->tq_mask |= BIT(endp_index);
 
 	bce_vhci_cmd_endpoint_create(&vhci->cq, devid, &endp->desc);
