@@ -945,6 +945,9 @@ static int bce_vhci_handle_firmware_event(struct bce_vhci *vhci,
 			int ret = bce_vhci_transfer_queue_pause(
 				tq, BCE_VHCI_PAUSE_FIRMWARE);
 
+			if (ret)
+				bce_vhci_transfer_queue_resume(
+					tq, BCE_VHCI_PAUSE_FIRMWARE);
 			pr_debug(
 				"FW endpoint request PAUSED dev=%u ep=%02x paused_by=%x state=%x active=%u ret=%d reply=%u\n",
 				devid, tq->endp_addr, tq->paused_by, tq->state,

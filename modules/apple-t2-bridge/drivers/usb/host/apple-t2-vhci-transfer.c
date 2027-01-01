@@ -410,7 +410,7 @@ static void bce_vhci_transfer_queue_completion(struct apple_bce_sq *sq)
 int bce_vhci_transfer_queue_do_pause(struct bce_vhci_transfer_queue *q)
 {
 	unsigned long flags;
-	int status;
+	int status, flush_status;
 	u8 endp_addr = (u8)(q->endp->desc.bEndpointAddress & 0x8F);
 	int pending;
 	long timeout;
@@ -426,13 +426,10 @@ int bce_vhci_transfer_queue_do_pause(struct bce_vhci_transfer_queue *q)
 				q->sq_out_wait_queue,
 				atomic_read(&q->sq_out_pending) == 0,
 				msecs_to_jiffies(2000));
-			if (!timeout && atomic_read(&q->sq_out_pending) > 0) {
-				status = -ETIMEDOUT;
+			if (!timeout && atomic_read(&q->sq_out_pending) > 0)
 				pr_err("[%02x] pause timeout waiting for %d outputs\n",
 				       q->endp_addr,
 				       atomic_read(&q->sq_out_pending));
-				goto restore_active;
-			}
 		}
 	}
 	bce_vhci_transfer_queue_remove_pending(q);
@@ -444,31 +441,18 @@ int bce_vhci_transfer_queue_do_pause(struct bce_vhci_transfer_queue *q)
 		status = 0;
 	else if (!status && q->state != BCE_VHCI_ENDPOINT_PAUSED)
 		status = -EINVAL;
-	if (status)
-		goto restore_active;
+
+	/* URBs are given back even if the pause failed, so always flush */
 	if (q->sq_in) {
-		status = apple_bce_sq_flush(q->sq_in);
-		if (status)
-			goto restore_endpoint;
+		flush_status = apple_bce_sq_flush(q->sq_in);
+		if (!status)
+			status = flush_status;
 	}
 	if (q->sq_out) {
-		status = apple_bce_sq_flush(q->sq_out);
-		if (status)
-			goto restore_endpoint;
+		flush_status = apple_bce_sq_flush(q->sq_out);
+		if (!status)
+			status = flush_status;
 	}
-	return 0;
-
-restore_endpoint:
-	if (bce_vhci_transfer_queue_do_resume(q))
-		pr_err("[%02x] failed to restore endpoint after pause error\n",
-		       q->endp_addr);
-	return status;
-
-restore_active:
-	spin_lock_irqsave(&q->urb_lock, flags);
-	q->active = true;
-	bce_vhci_transfer_queue_deliver_pending(q);
-	spin_unlock_irqrestore(&q->urb_lock, flags);
 	return status;
 }
 
@@ -543,8 +527,7 @@ int bce_vhci_transfer_queue_pause(struct bce_vhci_transfer_queue *q,
 	if ((q->paused_by & src) != src) {
 		if (!q->paused_by)
 			ret = bce_vhci_transfer_queue_do_pause(q);
-		if (!ret)
-			q->paused_by |= src;
+		q->paused_by |= src;
 	}
 	if (bce_vhci_transfer_queue_is_ep0(q) || ret)
 		pr_debug(
