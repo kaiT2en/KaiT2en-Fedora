@@ -1127,6 +1127,7 @@ static int bce_vhci_urb_continue_out(struct bce_vhci_urb *urb)
 static int bce_vhci_urb_data_update(struct bce_vhci_urb *urb,
 				    struct bce_vhci_message *msg)
 {
+	int maxp = usb_endpoint_maxp(&urb->urb->ep->desc);
 	int status;
 
 	if (urb->state == BCE_VHCI_URB_WAITING_FOR_TRANSFER_REQUEST) {
@@ -1150,6 +1151,15 @@ static int bce_vhci_urb_data_update(struct bce_vhci_urb *urb,
 			if (status)
 				return bce_vhci_urb_fail_data_transfer(urb,
 								       status);
+
+			/*
+			 * A short or empty packet ends the request. Otherwise
+			 * keep the rest of it (-EAGAIN) for the next URB.
+			 */
+			msg->param2 -= request_length;
+			if (!urb->is_control && request_length &&
+			    request_length % maxp == 0 && msg->param2)
+				return -EAGAIN;
 			return 0;
 		}
 	}
