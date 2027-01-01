@@ -262,6 +262,9 @@ bce_vhci_transfer_queue_deliver_pending(struct bce_vhci_transfer_queue *q)
 	struct urb *urb;
 	struct bce_vhci_list_message *lm;
 
+	if (!q->active)
+		return;
+
 	while (!list_empty(&q->endp->urb_list) && !list_empty(&q->evq)) {
 		urb = list_first_entry(&q->endp->urb_list, struct urb,
 				       urb_list);
@@ -315,16 +318,12 @@ void bce_vhci_transfer_queue_event(struct bce_vhci_transfer_queue *q,
 	/* Paused queues may still complete in-flight work but must not deliver new work. */
 	if (!q->active) {
 		/*
-		 * Ports are resumed before their endpoint queues.  bridgeOS may send
-		 * a fresh transfer window as soon as the port becomes active, so keep
-		 * that request until the system-resume owner reactivates the queue.
-		 * Dropping it leaves bulk OUT users such as cdc_ncm waiting forever.
-		 * Internal recovery only needs this treatment for EP0.
+		 * The T2 repeats its open transfer requests before it answers
+		 * the resume command. Keep them until the queue is active,
+		 * dropping them leaves bulk OUT users such as cdc_ncm waiting
+		 * forever.
 		 */
-		if (msg->cmd == BCE_VHCI_CMD_TRANSFER_REQUEST &&
-		    ((q->paused_by & BCE_VHCI_PAUSE_SUSPEND) ||
-		     (bce_vhci_transfer_queue_is_ep0(q) &&
-		      (q->paused_by & BCE_VHCI_PAUSE_INTERNAL_WQ)))) {
+		if (msg->cmd == BCE_VHCI_CMD_TRANSFER_REQUEST && q->paused_by) {
 			bce_vhci_transfer_queue_log_event(
 				q, msg, "defer-inactive-resume");
 			if (!bce_vhci_transfer_queue_defer_event(q, msg))
