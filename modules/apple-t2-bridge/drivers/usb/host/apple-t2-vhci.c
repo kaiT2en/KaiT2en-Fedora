@@ -1078,6 +1078,8 @@ static void bce_vhci_handle_system_event(struct bce_vhci_event_queue *q,
 			msg->param1,
 			bce_vhci_port_state_change_label(msg->param2),
 			msg->status, msg->param2);
+	} else if (msg->cmd == BCE_VHCI_EV_CONTROLLER_FAILED) {
+		pr_err("T2 USB controller failed\n");
 	} else {
 		pr_warn("Unhandled system event: %x s=%x p1=%x p2=%llx\n",
 			msg->cmd, msg->status, msg->param1, msg->param2);
