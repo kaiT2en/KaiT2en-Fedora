@@ -493,7 +493,7 @@ int bce_vhci_transfer_queue_do_resume(struct bce_vhci_transfer_queue *q)
 						 endp_addr,
 						 BCE_VHCI_ENDPOINT_ACTIVE,
 						 &q->state);
-	/* still halted, the next URB or usb_clear_halt() resets it */
+	/* still halted, wait for usb_clear_halt() */
 	if (status == -EREMOTEIO && q->state == BCE_VHCI_ENDPOINT_STALLED)
 		return 0;
 	if (status) {
@@ -588,6 +588,24 @@ int bce_vhci_transfer_queue_resume(struct bce_vhci_transfer_queue *q,
 	return ret;
 }
 
+/* Fail the first URB, so that its driver calls usb_clear_halt(). */
+static void
+bce_vhci_transfer_queue_report_halt(struct bce_vhci_transfer_queue *q)
+{
+	struct bce_vhci_urb *vurb;
+	struct urb *urb;
+
+	list_for_each_entry(urb, &q->endp->urb_list, urb_list) {
+		vurb = urb->hcpriv;
+		/* the cancel work completes a cancelled URB */
+		if (vurb->state == BCE_VHCI_URB_CANCELLED)
+			continue;
+		urb->actual_length = vurb->receive_offset;
+		bce_vhci_urb_complete(vurb, -EPIPE);
+		break;
+	}
+}
+
 static void bce_vhci_transfer_queue_reset(struct bce_vhci_transfer_queue *q)
 {
 	unsigned long flags;
@@ -625,9 +643,12 @@ static void bce_vhci_transfer_queue_reset(struct bce_vhci_transfer_queue *q)
 	/* refused until the halt is cleared on the device */
 	if (!status)
 		q->stalled = false;
+	else
+		bce_vhci_transfer_queue_report_halt(q);
 	spin_unlock_irqrestore(&q->urb_lock, flags);
 	mutex_unlock(&q->pause_lock);
 	bce_vhci_transfer_queue_resume(q, BCE_VHCI_PAUSE_INTERNAL_WQ);
+	bce_vhci_transfer_queue_giveback(q);
 	pr_debug(
 		"tq reset done dev=%u port=%d ep=%02x active=%u paused_by=%x stalled=%u state=%u remaining=%u\n",
 		q->dev_addr, bce_vhci_transfer_queue_port(q), q->endp_addr,

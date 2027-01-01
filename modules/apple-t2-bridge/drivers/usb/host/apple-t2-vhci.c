@@ -960,12 +960,9 @@ static int bce_vhci_handle_firmware_event(struct bce_vhci *vhci,
 			tq->active = false;
 			tq->stalled = true;
 			spin_unlock_irqrestore(&tq->urb_lock, flags);
-			pr_warn("firmware endpoint stalled dev=%u ep=%02x paused_by=%x; %s\n",
-				devid, tq->endp_addr, tq->paused_by,
-				tq->endp_addr == 0x00 ? "scheduling EP0 reset" :
-							"leaving stalled");
-			if (tq->endp_addr == 0x00)
-				bce_vhci_transfer_queue_request_reset(tq);
+			pr_warn("firmware endpoint stalled dev=%u ep=%02x paused_by=%x\n",
+				devid, tq->endp_addr, tq->paused_by);
+			bce_vhci_transfer_queue_request_reset(tq);
 			return BCE_VHCI_SUCCESS;
 		}
 		return BCE_VHCI_BAD_ARGUMENT;
