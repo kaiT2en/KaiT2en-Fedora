@@ -441,12 +441,12 @@ int bce_vhci_transfer_queue_do_pause(struct bce_vhci_transfer_queue *q)
 						 endp_addr,
 						 BCE_VHCI_ENDPOINT_PAUSED,
 						 &q->state);
+	if (status == -EREMOTEIO && q->state == BCE_VHCI_ENDPOINT_STALLED)
+		status = 0;
+	else if (!status && q->state != BCE_VHCI_ENDPOINT_PAUSED)
+		status = -EINVAL;
 	if (status)
 		goto restore_active;
-	if (q->state != BCE_VHCI_ENDPOINT_PAUSED) {
-		status = -EINVAL;
-		goto restore_active;
-	}
 	if (q->sq_in) {
 		status = apple_bce_sq_flush(q->sq_in);
 		if (status)
@@ -493,6 +493,9 @@ int bce_vhci_transfer_queue_do_resume(struct bce_vhci_transfer_queue *q)
 						 endp_addr,
 						 BCE_VHCI_ENDPOINT_ACTIVE,
 						 &q->state);
+	/* still halted, the next URB or usb_clear_halt() resets it */
+	if (status == -EREMOTEIO && q->state == BCE_VHCI_ENDPOINT_STALLED)
+		return 0;
 	if (status) {
 		pr_warn("tq resume set-active failed dev=%u port=%d ep=%02x status=%d ret_state=%u active=%u paused_by=%x stalled=%u\n",
 			q->dev_addr, bce_vhci_transfer_queue_port(q),
@@ -588,6 +591,7 @@ int bce_vhci_transfer_queue_resume(struct bce_vhci_transfer_queue *q,
 static void bce_vhci_transfer_queue_reset(struct bce_vhci_transfer_queue *q)
 {
 	unsigned long flags;
+	int status;
 
 	mutex_lock(&q->pause_lock);
 	spin_lock_irqsave(&q->urb_lock, flags);
@@ -615,11 +619,12 @@ static void bce_vhci_transfer_queue_reset(struct bce_vhci_transfer_queue *q)
 		apple_bce_sq_flush(q->sq_out);
 	pr_debug("tq reset command dev=%u port=%d ep=%02x\n", q->dev_addr,
 		 bce_vhci_transfer_queue_port(q), q->endp_addr);
-	bce_vhci_cmd_endpoint_reset(&q->vhci->cq, q->dev_addr,
-				    (u8)(q->endp->desc.bEndpointAddress &
-					 0x8F));
+	status = bce_vhci_cmd_endpoint_reset(&q->vhci->cq, q->dev_addr,
+					     q->endp_addr);
 	spin_lock_irqsave(&q->urb_lock, flags);
-	q->stalled = false;
+	/* refused until the halt is cleared on the device */
+	if (!status)
+		q->stalled = false;
 	spin_unlock_irqrestore(&q->urb_lock, flags);
 	mutex_unlock(&q->pause_lock);
 	bce_vhci_transfer_queue_resume(q, BCE_VHCI_PAUSE_INTERNAL_WQ);
