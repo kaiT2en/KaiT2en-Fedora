@@ -108,7 +108,7 @@ void bce_vhci_destroy_transfer_queue(struct bce_vhci *vhci,
 static inline bool
 bce_vhci_transfer_queue_can_init_urb(struct bce_vhci_transfer_queue *q)
 {
-	return q->remaining_active_requests > 0;
+	return q->active && q->remaining_active_requests > 0;
 }
 
 static bool
