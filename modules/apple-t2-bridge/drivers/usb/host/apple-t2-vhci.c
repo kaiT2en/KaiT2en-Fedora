@@ -885,7 +885,7 @@ static void bce_vhci_send_fw_event_response(struct bce_vhci *vhci,
 					    struct bce_vhci_message *req,
 					    u16 status)
 {
-	unsigned long timeout = 1000;
+	unsigned long timeout = msecs_to_jiffies(1000);
 	struct bce_vhci_message r = *req;
 
 	r.cmd = (u16)(req->cmd | 0x8000u);

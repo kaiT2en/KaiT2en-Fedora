@@ -295,7 +295,8 @@ static int __bce_vhci_command_queue_execute(struct bce_vhci_command_queue *cq,
 		creq.cmd |= 0x4000;
 		bce_vhci_message_queue_write(cq->mq, &creq);
 
-		if (!wait_for_completion_timeout(&c->completion, 1000)) {
+		if (!wait_for_completion_timeout(&c->completion,
+						 msecs_to_jiffies(1000))) {
 			pr_err("Possible desync, cmd cancel timed out\n");
 			return -ETIMEDOUT;
 		}
