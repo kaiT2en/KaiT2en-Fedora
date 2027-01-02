@@ -164,6 +164,10 @@ void bce_vhci_event_queue_submit_pending(struct bce_vhci_event_queue *q,
 {
 	int idx;
 
+	/* the T2 would not return buffers that are posted after the flush */
+	if (READ_ONCE(q->paused))
+		return;
+
 	while (count--) {
 		if (apple_bce_sq_reserve(q->sq, NULL)) {
 			pr_err("Failed to reserve an event queue submission\n");
@@ -184,6 +188,7 @@ int bce_vhci_event_queue_pause(struct bce_vhci_event_queue *q)
 	unsigned long timeout;
 
 	reinit_completion(&q->queue_empty_completion);
+	WRITE_ONCE(q->paused, true);
 	status = apple_bce_sq_flush(q->sq);
 	if (status) {
 		pr_err("failed to flush event queue: %d\n", status);
@@ -203,6 +208,7 @@ int bce_vhci_event_queue_pause(struct bce_vhci_event_queue *q)
 
 void bce_vhci_event_queue_resume(struct bce_vhci_event_queue *q)
 {
+	WRITE_ONCE(q->paused, false);
 	if (!apple_bce_sq_idle(q->sq)) {
 		pr_err("resume of a queue with pending submissions\n");
 		return;
