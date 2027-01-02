@@ -86,6 +86,7 @@ static int bce_vhci_create(struct device *dev, struct bce_vhci *vhci)
 	vhci->hcd->self.no_sg_constraint = 1;
 	*((struct bce_vhci **)vhci->hcd->hcd_priv) = vhci;
 	vhci->hcd->speed = HCD_USB2;
+	vhci->hcd->uses_new_polling = 1;
 
 	status = __bce_vhci_add_hcd(vhci);
 	if (status)
@@ -96,14 +97,14 @@ static int bce_vhci_create(struct device *dev, struct bce_vhci *vhci)
 
 fail_hcd:
 	bce_vhci_destroy_event_queues(vhci);
+	/* the event handlers need the HCD until here */
+	usb_put_hcd(vhci->hcd);
 fail_eq:
 	bce_vhci_destroy_message_queues(vhci);
 fail_mq:
 	destroy_workqueue(vhci->tq_state_wq);
 	vhci->tq_state_wq = NULL;
 fail_wq:
-	if (!status)
-		status = -EINVAL;
 	return status;
 }
 
@@ -111,6 +112,8 @@ static void bce_vhci_destroy(struct bce_vhci *vhci)
 {
 	bce_vhci_remove_hcd(vhci);
 	bce_vhci_destroy_event_queues(vhci);
+	/* the event handlers need the HCD until here */
+	usb_put_hcd(vhci->hcd);
 	bce_vhci_destroy_message_queues(vhci);
 	destroy_workqueue(vhci->tq_state_wq);
 	vhci->tq_state_wq = NULL;
@@ -221,7 +224,6 @@ static int bce_vhci_start_controller(struct bce_vhci *vhci)
 {
 	int status;
 	u16 port_mask = 0;
-	bce_vhci_port_t port_no = 0;
 
 	status = bce_vhci_cmd_controller_enable(&vhci->cq, 1, &port_mask);
 	if (status)
@@ -231,11 +233,8 @@ static int bce_vhci_start_controller(struct bce_vhci *vhci)
 	status = bce_vhci_cmd_controller_start(&vhci->cq);
 	if (status)
 		return status;
-	while (port_mask) {
-		port_no += 1;
-		port_mask >>= 1;
-	}
-	vhci->port_count = port_no;
+	/* port N is bit N, bit 0 is unused */
+	vhci->port_count = fls(port_mask >> 1);
 	return 0;
 }
 
@@ -258,7 +257,10 @@ static int bce_vhci_hub_status_data(struct usb_hcd *hcd, char *buf)
 	return vhci->port_count >= 8 ? 2 : 1;
 }
 
-static int bce_vhci_reset_device(struct bce_vhci *vhci, int index, u16 timeout);
+static int bce_vhci_reset_device(struct bce_vhci *vhci, int index);
+static void bce_vhci_teardown_device(struct bce_vhci *vhci, int port);
+static int bce_vhci_add_endpoint(struct usb_hcd *hcd, struct usb_device *udev,
+				 struct usb_host_endpoint *endp);
 
 static int bce_vhci_hub_control(struct usb_hcd *hcd, u16 type_req, u16 wValue,
 				u16 wIndex, char *buf, u16 wLength)
@@ -273,8 +275,7 @@ static int bce_vhci_hub_control(struct usb_hcd *hcd, u16 type_req, u16 wValue,
 	bool reset_resume;
 	bool change_pending;
 
-	if (type_req == GetHubDescriptor &&
-	    wLength >= sizeof(struct usb_hub_descriptor)) {
+	if (type_req == GetHubDescriptor) {
 		hd = (struct usb_hub_descriptor *)buf;
 		memset(hd, 0, sizeof(*hd));
 		hd->bDescLength = sizeof(struct usb_hub_descriptor);
@@ -298,6 +299,9 @@ static int bce_vhci_hub_control(struct usb_hcd *hcd, u16 type_req, u16 wValue,
 		hs->wHubStatus = 0;
 		hs->wHubChange = 0;
 		return 0;
+	} else if (!wIndex || wIndex > vhci->port_count) {
+		/* all other requests are for a port */
+		return -EPIPE;
 	} else if (type_req == GetPortStatus && wLength >= 4 /* usb 2.0 */) {
 		ps = (struct usb_port_status *)buf;
 		ps->wPortStatus = 0;
@@ -306,24 +310,24 @@ static int bce_vhci_hub_control(struct usb_hcd *hcd, u16 type_req, u16 wValue,
 		if (vhci->port_power_mask & BIT(wIndex))
 			ps->wPortStatus |= USB_PORT_STAT_POWER;
 
-		change_pending =
-			wIndex && wIndex < ARRAY_SIZE(vhci->port_to_device) &&
-			test_and_clear_bit(wIndex - 1,
-					   &vhci->port_change_pending);
+		change_pending = test_and_clear_bit(wIndex - 1,
+						    &vhci->port_change_pending);
 
 		if (!(bce_vhci_port_mask & BIT(wIndex)))
 			return 0;
 
 		status = bce_vhci_cmd_port_status(&vhci->cq, (u8)wIndex, 0,
 						  &port_status);
-		if (status) {
-			if (change_pending)
-				set_bit(wIndex - 1, &vhci->port_change_pending);
-			return status;
-		}
 		if (change_pending &&
-		    (port_status & BCE_VHCI_PORT_STATUS_C_CONNECTION))
+		    (status ||
+		     (port_status & BCE_VHCI_PORT_STATUS_C_CONNECTION))) {
+			/* the port change isn't cleared yet, poll again */
 			set_bit(wIndex - 1, &vhci->port_change_pending);
+			mod_timer(&hcd->rh_timer,
+				  jiffies + msecs_to_jiffies(250));
+		}
+		if (status)
+			return status;
 
 		/*
 		 * bridgeOS does not re-arm a preserved device's bulk OUT read credits
@@ -335,7 +339,6 @@ static int bce_vhci_hub_control(struct usb_hcd *hcd, u16 type_req, u16 wValue,
 		 * credits do survive sleep.
 		 */
 		reset_resume =
-			wIndex <= BITS_PER_LONG &&
 			test_bit(wIndex - 1, &vhci->stateful_reset_ports);
 
 		if ((port_status & BCE_VHCI_PORT_STATUS_ENABLED) &&
@@ -371,10 +374,8 @@ static int bce_vhci_hub_control(struct usb_hcd *hcd, u16 type_req, u16 wValue,
 		}
 		if (wValue == USB_PORT_FEAT_RESET) {
 			pr_debug("hub SetPortFeature RESET port=%u\n", wIndex);
-			if (wIndex <= BITS_PER_LONG)
-				clear_bit(wIndex - 1,
-					  &vhci->stateful_reset_ports);
-			return bce_vhci_reset_device(vhci, wIndex, wValue);
+			clear_bit(wIndex - 1, &vhci->stateful_reset_ports);
+			return bce_vhci_reset_device(vhci, wIndex);
 		}
 		if (wValue == USB_PORT_FEAT_SUSPEND) {
 			/* trace the usbcore hub state machine against the T2 port commands */
@@ -417,10 +418,9 @@ static int bce_vhci_hub_control(struct usb_hcd *hcd, u16 type_req, u16 wValue,
 			return status;
 		}
 	}
-	pr_err("%s unhandled request: %x %i %i [bufl=%i]\n", __func__, type_req,
-	       wValue, wIndex, wLength);
-	dump_stack();
-	return -EIO;
+	pr_debug("unsupported hub request %x value %x index %x\n", type_req,
+		 wValue, wIndex);
+	return -EPIPE;
 }
 
 static int bce_vhci_enable_device(struct usb_hcd *hcd, struct usb_device *udev)
@@ -428,6 +428,7 @@ static int bce_vhci_enable_device(struct usb_hcd *hcd, struct usb_device *udev)
 	struct bce_vhci *vhci = bce_vhci_from_hcd(hcd);
 	struct bce_vhci_device *vdev;
 	bce_vhci_device_t devid;
+	int status;
 
 	pr_debug("enable_device port=%u\n", udev->portnum);
 
@@ -450,13 +451,10 @@ static int bce_vhci_enable_device(struct usb_hcd *hcd, struct usb_device *udev)
 	vhci->port_to_device[udev->portnum] = devid;
 	vhci->devices[devid] = vdev;
 
-	bce_vhci_create_transfer_queue(vhci, &vdev->tq[0], &udev->ep0, devid,
-				       DMA_BIDIRECTIONAL);
-	udev->ep0.hcpriv = &vdev->tq[0];
-	vdev->tq_mask |= BIT(0);
-
-	bce_vhci_cmd_endpoint_create(&vhci->cq, devid, &udev->ep0.desc);
-	return 0;
+	status = bce_vhci_add_endpoint(hcd, udev, &udev->ep0);
+	if (status)
+		bce_vhci_teardown_device(vhci, udev->portnum);
+	return status;
 }
 
 static int bce_vhci_address_device(struct usb_hcd *hcd, struct usb_device *udev,
@@ -469,107 +467,56 @@ static int bce_vhci_address_device(struct usb_hcd *hcd, struct usb_device *udev,
 	return bce_vhci_enable_device(hcd, udev);
 }
 
-static void bce_vhci_free_device(struct usb_hcd *hcd, struct usb_device *udev)
+static void bce_vhci_teardown_device(struct bce_vhci *vhci, int port)
 {
-	struct bce_vhci *vhci = bce_vhci_from_hcd(hcd);
+	bce_vhci_device_t devid = vhci->port_to_device[port];
+	struct bce_vhci_device *dev = vhci->devices[devid];
 	int i;
-	bce_vhci_device_t devid;
-	struct bce_vhci_device *dev;
 
-	pr_debug("free_device port=%u\n", udev->portnum);
-	if (!vhci->port_to_device[udev->portnum])
-		return;
-	devid = vhci->port_to_device[udev->portnum];
-	dev = vhci->devices[devid];
 	for (i = 0; i < 32; i++) {
 		if (dev->tq_mask & BIT(i)) {
-			if (!bce_vhci_transfer_queue_pause(
-				    &dev->tq[i], BCE_VHCI_PAUSE_SHUTDOWN))
-				bce_vhci_cmd_endpoint_destroy(
-					&vhci->cq, devid, dev->tq[i].endp_addr);
-			else
-				pr_warn("[%02x] pause not confirmed, skipping endpoint destroy\n",
-					dev->tq[i].endp_addr);
+			bce_vhci_transfer_queue_pause(&dev->tq[i],
+						      BCE_VHCI_PAUSE_SHUTDOWN);
+			bce_vhci_cmd_endpoint_destroy(&vhci->cq, devid,
+						      dev->tq[i].endp_addr);
 			if (dev->tq[i].endp)
 				dev->tq[i].endp->hcpriv = NULL;
-			bce_vhci_destroy_transfer_queue(vhci, &dev->tq[i]);
 		}
 	}
+
+	/* hide the device from firmware events and wait for running ones */
 	vhci->devices[devid] = NULL;
-	vhci->port_to_device[udev->portnum] = 0;
-	if (udev->portnum <= BITS_PER_LONG)
-		clear_bit(udev->portnum - 1, &vhci->stateful_reset_ports);
+	flush_work(&vhci->w_fw_events);
+
+	for (i = 0; i < 32; i++) {
+		if (dev->tq_mask & BIT(i))
+			bce_vhci_destroy_transfer_queue(vhci, &dev->tq[i]);
+	}
+	vhci->port_to_device[port] = 0;
 	bce_vhci_cmd_device_destroy(&vhci->cq, devid);
 	kfree(dev);
 }
 
-static int bce_vhci_reset_device(struct bce_vhci *vhci, int index, u16 timeout)
+static void bce_vhci_free_device(struct usb_hcd *hcd, struct usb_device *udev)
 {
-	struct bce_vhci_device *dev = NULL;
-	bce_vhci_device_t devid;
-	int i;
-	int status;
-	enum dma_data_direction dir;
+	struct bce_vhci *vhci = bce_vhci_from_hcd(hcd);
 
+	pr_debug("free_device port=%u\n", udev->portnum);
+	if (!vhci->port_to_device[udev->portnum])
+		return;
+	bce_vhci_teardown_device(vhci, udev->portnum);
+	if (udev->portnum <= BITS_PER_LONG)
+		clear_bit(udev->portnum - 1, &vhci->stateful_reset_ports);
+}
+
+static int bce_vhci_reset_device(struct bce_vhci *vhci, int index)
+{
 	pr_debug("reset_device port=%d\n", index);
 
-	devid = vhci->port_to_device[index];
-	if (devid) {
-		dev = vhci->devices[devid];
-
-		for (i = 0; i < 32; i++) {
-			if (dev->tq_mask & BIT(i)) {
-				if (!bce_vhci_transfer_queue_pause(
-					    &dev->tq[i],
-					    BCE_VHCI_PAUSE_SHUTDOWN))
-					bce_vhci_cmd_endpoint_destroy(
-						&vhci->cq, devid,
-						dev->tq[i].endp_addr);
-				else
-					pr_warn("[%02x] pause not confirmed, skipping endpoint destroy\n",
-						dev->tq[i].endp_addr);
-				if (dev->tq[i].endp)
-					dev->tq[i].endp->hcpriv = NULL;
-				bce_vhci_destroy_transfer_queue(vhci,
-								&dev->tq[i]);
-			}
-		}
-		vhci->devices[devid] = NULL;
-		vhci->port_to_device[index] = 0;
-		bce_vhci_cmd_device_destroy(&vhci->cq, devid);
-	}
-	status = bce_vhci_cmd_port_reset(&vhci->cq, (u8)index, timeout);
-
-	if (dev) {
-		status = bce_vhci_cmd_device_create(&vhci->cq, index, &devid);
-		if (status)
-			return status;
-		if (devid >= ARRAY_SIZE(vhci->devices))
-			return -EIO;
-		vhci->devices[devid] = dev;
-		vhci->port_to_device[index] = devid;
-
-		for (i = 0; i < 32; i++) {
-			if (dev->tq_mask & BIT(i)) {
-				dir = usb_endpoint_dir_in(
-					      &dev->tq[i].endp->desc) ?
-					      DMA_FROM_DEVICE :
-					      DMA_TO_DEVICE;
-				if (i == 0)
-					dir = DMA_BIDIRECTIONAL;
-				bce_vhci_create_transfer_queue(vhci,
-							       &dev->tq[i],
-							       dev->tq[i].endp,
-							       devid, dir);
-				dev->tq[i].endp->hcpriv = &dev->tq[i];
-				bce_vhci_cmd_endpoint_create(
-					&vhci->cq, devid,
-					&dev->tq[i].endp->desc);
-			}
-		}
-	}
-
-	return status;
+	/* usbcore creates the device and its endpoints again after the reset */
+	if (vhci->port_to_device[index])
+		bce_vhci_teardown_device(vhci, index);
+	return bce_vhci_cmd_port_reset(&vhci->cq, (u8)index);
 }
 
 static int bce_vhci_check_bandwidth(struct usb_hcd *hcd,
@@ -766,6 +713,9 @@ static int bce_vhci_add_endpoint(struct usb_hcd *hcd, struct usb_device *udev,
 	struct bce_vhci *vhci = bce_vhci_from_hcd(hcd);
 	bce_vhci_device_t devid = vhci->port_to_device[udev->portnum];
 	struct bce_vhci_device *vdev = vhci->devices[devid];
+	struct bce_vhci_transfer_queue *q;
+	enum dma_data_direction dir;
+	int status;
 
 	pr_debug("add_endpoint port=%u dev=%u ep_index=%u\n", udev->portnum,
 		 devid, endp_index);
@@ -774,19 +724,34 @@ static int bce_vhci_add_endpoint(struct usb_hcd *hcd, struct usb_device *udev,
 		return 0;
 	if (!vdev)
 		return -ENODEV;
+	q = &vdev->tq[endp_index];
 	if (vdev->tq_mask & BIT(endp_index)) {
-		endp->hcpriv = &vdev->tq[endp_index];
+		endp->hcpriv = q;
 		return 0;
 	}
 
-	bce_vhci_create_transfer_queue(vhci, &vdev->tq[endp_index], endp, devid,
-				       usb_endpoint_dir_in(&endp->desc) ?
-					       DMA_FROM_DEVICE :
-					       DMA_TO_DEVICE);
-	endp->hcpriv = &vdev->tq[endp_index];
+	if (usb_endpoint_xfer_control(&endp->desc))
+		dir = DMA_BIDIRECTIONAL;
+	else if (usb_endpoint_dir_in(&endp->desc))
+		dir = DMA_FROM_DEVICE;
+	else
+		dir = DMA_TO_DEVICE;
+
+	status = bce_vhci_create_transfer_queue(vhci, q, endp, devid, dir);
+	if (status)
+		return status;
 	vdev->tq_mask |= BIT(endp_index);
 
-	bce_vhci_cmd_endpoint_create(&vhci->cq, devid, &endp->desc);
+	status = bce_vhci_cmd_endpoint_create(&vhci->cq, devid, &endp->desc);
+	if (status) {
+		pr_err("port %u: failed to create endpoint %02x: %d\n",
+		       udev->portnum, endp->desc.bEndpointAddress, status);
+		vdev->tq_mask &= ~BIT(endp_index);
+		flush_work(&vhci->w_fw_events);
+		bce_vhci_destroy_transfer_queue(vhci, q);
+		return status;
+	}
+	endp->hcpriv = q;
 	return 0;
 }
 
@@ -815,17 +780,33 @@ static int bce_vhci_drop_endpoint(struct usb_hcd *hcd, struct usb_device *udev,
 		}
 	}
 
-	if (!bce_vhci_transfer_queue_pause(q, BCE_VHCI_PAUSE_SHUTDOWN))
-		bce_vhci_cmd_endpoint_destroy(&vhci->cq, devid,
-					      (u8)(endp->desc.bEndpointAddress &
-						   0x8Fu));
-	else
-		pr_warn("[%02x] pause not confirmed, skipping endpoint destroy\n",
-			(u8)(endp->desc.bEndpointAddress & 0x8Fu));
+	bce_vhci_transfer_queue_pause(q, BCE_VHCI_PAUSE_SHUTDOWN);
+	bce_vhci_cmd_endpoint_destroy(&vhci->cq, devid, q->endp_addr);
 	vdev->tq_mask &= ~BIT(endp_index);
+	flush_work(&vhci->w_fw_events);
 	bce_vhci_destroy_transfer_queue(vhci, q);
 	endp->hcpriv = NULL;
 	return 0;
+}
+
+static void bce_vhci_reset_bandwidth(struct usb_hcd *hcd,
+				     struct usb_device *udev)
+{
+	struct bce_vhci *vhci = bce_vhci_from_hcd(hcd);
+	bce_vhci_device_t devid = vhci->port_to_device[udev->portnum];
+	struct bce_vhci_device *vdev = vhci->devices[devid];
+	struct usb_host_endpoint *endp;
+	int i;
+
+	if (!vdev)
+		return;
+
+	/* drop the endpoints that were added before the failure */
+	for (i = 1; i < 32; i++) {
+		endp = i < 16 ? udev->ep_out[i] : udev->ep_in[i - 16];
+		if ((vdev->tq_mask & BIT(i)) && vdev->tq[i].endp != endp)
+			bce_vhci_drop_endpoint(hcd, udev, vdev->tq[i].endp);
+	}
 }
 
 static int bce_vhci_create_message_queues(struct bce_vhci *vhci)
@@ -843,7 +824,6 @@ static int bce_vhci_create_message_queues(struct bce_vhci *vhci)
 		bce_vhci_destroy_message_queues(vhci);
 		return -EINVAL;
 	}
-	spin_lock_init(&vhci->msg_asynchronous_lock);
 	bce_vhci_command_queue_create(&vhci->cq, &vhci->msg_commands);
 	return 0;
 }
@@ -891,6 +871,7 @@ static int bce_vhci_create_event_queues(struct bce_vhci *vhci)
 
 static void bce_vhci_destroy_event_queues(struct bce_vhci *vhci)
 {
+	disable_work_sync(&vhci->w_fw_events);
 	bce_vhci_event_queue_destroy(vhci, &vhci->ev_commands);
 	bce_vhci_event_queue_destroy(vhci, &vhci->ev_system);
 	bce_vhci_event_queue_destroy(vhci, &vhci->ev_isochronous);
@@ -904,7 +885,7 @@ static void bce_vhci_send_fw_event_response(struct bce_vhci *vhci,
 					    struct bce_vhci_message *req,
 					    u16 status)
 {
-	unsigned long timeout = 1000;
+	unsigned long timeout = msecs_to_jiffies(1000);
 	struct bce_vhci_message r = *req;
 
 	r.cmd = (u16)(req->cmd | 0x8000u);
@@ -955,6 +936,9 @@ static int bce_vhci_handle_firmware_event(struct bce_vhci *vhci,
 			int ret = bce_vhci_transfer_queue_pause(
 				tq, BCE_VHCI_PAUSE_FIRMWARE);
 
+			if (ret)
+				bce_vhci_transfer_queue_resume(
+					tq, BCE_VHCI_PAUSE_FIRMWARE);
 			pr_debug(
 				"FW endpoint request PAUSED dev=%u ep=%02x paused_by=%x state=%x active=%u ret=%d reply=%u\n",
 				devid, tq->endp_addr, tq->paused_by, tq->state,
@@ -970,12 +954,9 @@ static int bce_vhci_handle_firmware_event(struct bce_vhci *vhci,
 			tq->active = false;
 			tq->stalled = true;
 			spin_unlock_irqrestore(&tq->urb_lock, flags);
-			pr_warn("firmware endpoint stalled dev=%u ep=%02x paused_by=%x; %s\n",
-				devid, tq->endp_addr, tq->paused_by,
-				tq->endp_addr == 0x00 ? "scheduling EP0 reset" :
-							"leaving stalled");
-			if (tq->endp_addr == 0x00)
-				bce_vhci_transfer_queue_request_reset(tq);
+			pr_warn("firmware endpoint stalled dev=%u ep=%02x paused_by=%x\n",
+				devid, tq->endp_addr, tq->paused_by);
+			bce_vhci_transfer_queue_request_reset(tq);
 			return BCE_VHCI_SUCCESS;
 		}
 		return BCE_VHCI_BAD_ARGUMENT;
@@ -991,35 +972,28 @@ static void bce_vhci_handle_firmware_events_w(struct work_struct *ws)
 	int result;
 	struct bce_vhci *vhci = container_of(ws, struct bce_vhci, w_fw_events);
 	struct apple_bce_sq *sq = vhci->ev_commands.sq;
-	struct apple_bce_completion *cq;
-	struct bce_vhci_message *msg, *msg2 = NULL;
+	struct apple_bce_completion *cq, *next = NULL;
+	struct bce_vhci_message *msg, *msg2;
 
 	while (true) {
-		if (msg2) {
-			msg = msg2;
-			msg2 = NULL;
-		} else {
-			cq = apple_bce_sq_next_completion(sq);
-			if (!cq)
-				break;
-			if (cq->status == APPLE_BCE_STATUS_ABORTED) {
-				apple_bce_sq_complete(sq);
-				continue;
-			}
-			msg = &vhci->ev_commands.data[apple_bce_sq_head(sq)];
+		cq = next ?: apple_bce_sq_next_completion(sq);
+		next = NULL;
+		if (!cq)
+			break;
+		if (cq->status == APPLE_BCE_STATUS_ABORTED) {
+			apple_bce_sq_complete(sq);
+			continue;
 		}
+		msg = &vhci->ev_commands.data[apple_bce_sq_head(sq)];
 
 		pr_debug("Got fw event: %x s=%x p1=%x p2=%llx\n", msg->cmd,
 			 msg->status, msg->param1, msg->param2);
-		cq = apple_bce_sq_next_completion(sq);
-		if (cq) {
+		next = apple_bce_sq_next_completion(sq);
+		if (next) {
 			msg2 = &vhci->ev_commands
 					.data[(apple_bce_sq_head(sq) + 1) %
 					      apple_bce_sq_size(sq)];
-			pr_debug("Got second fw event: %x s=%x p1=%x p2=%llx\n",
-				 msg->cmd, msg->status, msg->param1,
-				 msg->param2);
-			if (cq->status != APPLE_BCE_STATUS_ABORTED &&
+			if (next->status != APPLE_BCE_STATUS_ABORTED &&
 			    msg2->cmd == (msg->cmd | 0x4000) &&
 			    msg2->param1 == msg->param1) {
 				/* Take two elements */
@@ -1029,12 +1003,10 @@ static void bce_vhci_handle_firmware_events_w(struct work_struct *ws)
 
 				apple_bce_sq_complete(sq);
 				apple_bce_sq_complete(sq);
-				msg2 = NULL;
+				next = NULL;
 				cnt += 2;
 				continue;
 			}
-
-			pr_warn("Handle fw event - unexpected cancellation\n");
 		}
 
 		result = bce_vhci_handle_firmware_event(vhci, msg);
@@ -1091,6 +1063,8 @@ static void bce_vhci_handle_system_event(struct bce_vhci_event_queue *q,
 			msg->param1,
 			bce_vhci_port_state_change_label(msg->param2),
 			msg->status, msg->param2);
+	} else if (msg->cmd == BCE_VHCI_EV_CONTROLLER_FAILED) {
+		pr_err("T2 USB controller failed\n");
 	} else {
 		pr_warn("Unhandled system event: %x s=%x p1=%x p2=%llx\n",
 			msg->cmd, msg->status, msg->param1, msg->param2);
@@ -1144,6 +1118,7 @@ static const struct hc_driver bce_vhci_driver = {
 	.drop_endpoint = bce_vhci_drop_endpoint,
 	.endpoint_reset = bce_vhci_endpoint_reset,
 	.check_bandwidth = bce_vhci_check_bandwidth,
+	.reset_bandwidth = bce_vhci_reset_bandwidth,
 	.get_frame_number = bce_vhci_get_frame_number,
 	.bus_suspend = bce_vhci_bus_suspend,
 	.bus_resume = bce_vhci_bus_resume

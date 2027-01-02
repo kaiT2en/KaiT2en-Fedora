@@ -735,6 +735,7 @@ void apple_bce_sq_destroy(struct apple_bce_sq *sq)
 	    bce_cmd_simple(bce, BCE_CMD_UNREGISTER_MEMORY_QUEUE, sq->q.qid))
 		dev_err(&bce->pdev->dev, "failed to unregister SQ %u\n", sq->q.qid);
 	bce_queue_unpublish(bce, &sq->q);
+	apple_bce_sync_completions(bce);
 	bce_sq_free(sq);
 }
 EXPORT_SYMBOL_NS_GPL(apple_bce_sq_destroy, "APPLE_T2_BRIDGE");

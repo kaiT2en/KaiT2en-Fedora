@@ -21,6 +21,7 @@ int bce_vhci_message_queue_create(struct bce_vhci *vhci,
 {
 	int status;
 
+	spin_lock_init(&ret->lock);
 	ret->cq = apple_bce_cq_create(vhci->bce, VHCI_EVENT_QUEUE_EL_COUNT);
 	if (!ret->cq)
 		return -EINVAL;
@@ -55,12 +56,13 @@ void bce_vhci_message_queue_destroy(struct bce_vhci *vhci,
 {
 	if (!q->cq)
 		return;
+	apple_bce_sq_destroy(q->sq);
+	apple_bce_cq_destroy(q->cq);
+	/* the T2 needs the buffer until here */
 	dma_free_coherent(apple_bce_dma_device(vhci->bce),
 			  sizeof(struct bce_vhci_message) *
 				  VHCI_EVENT_QUEUE_EL_COUNT,
 			  q->data, q->dma_addr);
-	apple_bce_sq_destroy(q->sq);
-	apple_bce_cq_destroy(q->cq);
 }
 
 void bce_vhci_message_queue_write(struct bce_vhci_message_queue *q,
@@ -126,11 +128,12 @@ void bce_vhci_event_queue_destroy(struct bce_vhci *vhci,
 {
 	if (!q->sq)
 		return;
+	apple_bce_sq_destroy(q->sq);
+	/* the T2 needs the buffer until here */
 	dma_free_coherent(apple_bce_dma_device(vhci->bce),
 			  sizeof(struct bce_vhci_message) *
 				  VHCI_EVENT_QUEUE_EL_COUNT,
 			  q->data, q->dma_addr);
-	apple_bce_sq_destroy(q->sq);
 }
 
 static void bce_vhci_event_queue_completion(struct apple_bce_sq *sq)
@@ -161,6 +164,10 @@ void bce_vhci_event_queue_submit_pending(struct bce_vhci_event_queue *q,
 {
 	int idx;
 
+	/* the T2 would not return buffers that are posted after the flush */
+	if (READ_ONCE(q->paused))
+		return;
+
 	while (count--) {
 		if (apple_bce_sq_reserve(q->sq, NULL)) {
 			pr_err("Failed to reserve an event queue submission\n");
@@ -181,6 +188,7 @@ int bce_vhci_event_queue_pause(struct bce_vhci_event_queue *q)
 	unsigned long timeout;
 
 	reinit_completion(&q->queue_empty_completion);
+	WRITE_ONCE(q->paused, true);
 	status = apple_bce_sq_flush(q->sq);
 	if (status) {
 		pr_err("failed to flush event queue: %d\n", status);
@@ -200,6 +208,7 @@ int bce_vhci_event_queue_pause(struct bce_vhci_event_queue *q)
 
 void bce_vhci_event_queue_resume(struct bce_vhci_event_queue *q)
 {
+	WRITE_ONCE(q->paused, false);
 	if (!apple_bce_sq_idle(q->sq)) {
 		pr_err("resume of a queue with pending submissions\n");
 		return;
@@ -239,10 +248,15 @@ void bce_vhci_command_queue_deliver_completion(
 	struct bce_vhci_command_queue_completion *c = &cq->completion;
 
 	spin_lock(&cq->completion_lock);
-	if (c->result) {
+	/* a late reply to an earlier command must not complete this one */
+	if (c->result && msg->cmd == (c->request->cmd | 0x8000) &&
+	    msg->param1 == c->request->param1) {
 		*c->result = *msg;
 		complete(&c->completion);
 		c->result = NULL;
+	} else {
+		pr_warn("unexpected reply cmd=%x p1=%x\n", msg->cmd,
+			msg->param1);
 	}
 	spin_unlock(&cq->completion_lock);
 }
@@ -263,6 +277,7 @@ static int __bce_vhci_command_queue_execute(struct bce_vhci_command_queue *cq,
 		return status;
 
 	spin_lock(&cq->completion_lock);
+	c->request = req;
 	c->result = res;
 	reinit_completion(&c->completion);
 	spin_unlock(&cq->completion_lock);
@@ -271,7 +286,7 @@ static int __bce_vhci_command_queue_execute(struct bce_vhci_command_queue *cq,
 
 	if (!wait_for_completion_timeout(&c->completion, timeout)) {
 		/* Ask bridgeOS to cancel the command before reporting timeout. */
-		pr_debug("command timed out req=%x\n", req->cmd);
+		pr_warn("command timed out req=%x\n", req->cmd);
 		status = apple_bce_sq_reserve(cq->mq->sq, &timeout);
 		if (status)
 			return status;
@@ -280,27 +295,17 @@ static int __bce_vhci_command_queue_execute(struct bce_vhci_command_queue *cq,
 		creq.cmd |= 0x4000;
 		bce_vhci_message_queue_write(cq->mq, &creq);
 
-		if (!wait_for_completion_timeout(&c->completion, 1000)) {
+		if (!wait_for_completion_timeout(&c->completion,
+						 msecs_to_jiffies(1000))) {
 			pr_err("Possible desync, cmd cancel timed out\n");
-
-			spin_lock(&cq->completion_lock);
-			c->result = NULL;
-			spin_unlock(&cq->completion_lock);
 			return -ETIMEDOUT;
 		}
-		if ((res->cmd & ~0x8000) == creq.cmd)
-			return -ETIMEDOUT;
 		/* The original reply arrived after the cancellation was queued. */
 	}
 
-	if ((res->cmd & ~0x8000) != req->cmd) {
-		pr_err("Possible desync, cmd reply mismatch req=%x, res=%x\n",
-		       req->cmd, res->cmd);
-		return -EIO;
-	}
 	if (res->status == BCE_VHCI_SUCCESS)
 		return 0;
-	return res->status;
+	return -EREMOTEIO;
 }
 
 int bce_vhci_command_queue_execute(struct bce_vhci_command_queue *cq,
@@ -312,6 +317,10 @@ int bce_vhci_command_queue_execute(struct bce_vhci_command_queue *cq,
 
 	mutex_lock(&cq->mutex);
 	status = __bce_vhci_command_queue_execute(cq, req, res, timeout);
+	/* ignore late replies */
+	spin_lock(&cq->completion_lock);
+	cq->completion.result = NULL;
+	spin_unlock(&cq->completion_lock);
 	mutex_unlock(&cq->mutex);
 	return status;
 }

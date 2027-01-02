@@ -48,6 +48,7 @@ enum bce_vhci_command {
 
 	/* Device to host only */
 	BCE_VHCI_CMD_ENDPOINT_REQUEST_STATE = 0x43,
+	BCE_VHCI_EV_CONTROLLER_FAILED = 0x50,
 	BCE_VHCI_CMD_TRANSFER_REQUEST = 0x1000,
 	BCE_VHCI_CMD_CONTROL_TRANSFER_STATUS = 0x1005
 };
@@ -63,7 +64,7 @@ bce_vhci_cmd_controller_enable(struct bce_vhci_command_queue *q, u8 bus_num,
 			       u16 *port_mask)
 {
 	int status;
-	struct bce_vhci_message cmd, res;
+	struct bce_vhci_message cmd = {}, res;
 
 	cmd.cmd = BCE_VHCI_CMD_CONTROLLER_ENABLE;
 	cmd.param1 = 0x7100u | bus_num;
@@ -77,7 +78,7 @@ bce_vhci_cmd_controller_enable(struct bce_vhci_command_queue *q, u8 bus_num,
 static inline int
 bce_vhci_cmd_controller_disable(struct bce_vhci_command_queue *q)
 {
-	struct bce_vhci_message cmd, res;
+	struct bce_vhci_message cmd = {}, res;
 
 	cmd.cmd = BCE_VHCI_CMD_CONTROLLER_DISABLE;
 	return bce_vhci_command_queue_execute(q, &cmd, &res,
@@ -87,7 +88,7 @@ bce_vhci_cmd_controller_disable(struct bce_vhci_command_queue *q)
 static inline int
 bce_vhci_cmd_controller_start(struct bce_vhci_command_queue *q)
 {
-	struct bce_vhci_message cmd, res;
+	struct bce_vhci_message cmd = {}, res;
 
 	cmd.cmd = BCE_VHCI_CMD_CONTROLLER_START;
 	return bce_vhci_command_queue_execute(q, &cmd, &res,
@@ -97,7 +98,7 @@ bce_vhci_cmd_controller_start(struct bce_vhci_command_queue *q)
 static inline int
 bce_vhci_cmd_controller_pause(struct bce_vhci_command_queue *q)
 {
-	struct bce_vhci_message cmd, res;
+	struct bce_vhci_message cmd = {}, res;
 
 	cmd.cmd = BCE_VHCI_CMD_CONTROLLER_PAUSE;
 	return bce_vhci_command_queue_execute(q, &cmd, &res,
@@ -107,7 +108,7 @@ bce_vhci_cmd_controller_pause(struct bce_vhci_command_queue *q)
 static inline int bce_vhci_cmd_port_power_on(struct bce_vhci_command_queue *q,
 					     bce_vhci_port_t port)
 {
-	struct bce_vhci_message cmd, res;
+	struct bce_vhci_message cmd = {}, res;
 
 	cmd.cmd = BCE_VHCI_CMD_PORT_POWER_ON;
 	cmd.param1 = port;
@@ -118,7 +119,7 @@ static inline int bce_vhci_cmd_port_power_on(struct bce_vhci_command_queue *q,
 static inline int bce_vhci_cmd_port_power_off(struct bce_vhci_command_queue *q,
 					      bce_vhci_port_t port)
 {
-	struct bce_vhci_message cmd, res;
+	struct bce_vhci_message cmd = {}, res;
 
 	cmd.cmd = BCE_VHCI_CMD_PORT_POWER_OFF;
 	cmd.param1 = port;
@@ -129,7 +130,7 @@ static inline int bce_vhci_cmd_port_power_off(struct bce_vhci_command_queue *q,
 static inline int bce_vhci_cmd_port_resume(struct bce_vhci_command_queue *q,
 					   bce_vhci_port_t port)
 {
-	struct bce_vhci_message cmd, res;
+	struct bce_vhci_message cmd = {}, res;
 
 	cmd.cmd = BCE_VHCI_CMD_PORT_RESUME;
 	cmd.param1 = port;
@@ -140,7 +141,7 @@ static inline int bce_vhci_cmd_port_resume(struct bce_vhci_command_queue *q,
 static inline int bce_vhci_cmd_port_suspend(struct bce_vhci_command_queue *q,
 					    bce_vhci_port_t port)
 {
-	struct bce_vhci_message cmd, res;
+	struct bce_vhci_message cmd = {}, res;
 
 	cmd.cmd = BCE_VHCI_CMD_PORT_SUSPEND;
 	cmd.param1 = port;
@@ -149,13 +150,12 @@ static inline int bce_vhci_cmd_port_suspend(struct bce_vhci_command_queue *q,
 }
 
 static inline int bce_vhci_cmd_port_reset(struct bce_vhci_command_queue *q,
-					  bce_vhci_port_t port, u32 timeout)
+					  bce_vhci_port_t port)
 {
-	struct bce_vhci_message cmd, res;
+	struct bce_vhci_message cmd = {}, res;
 
 	cmd.cmd = BCE_VHCI_CMD_PORT_RESET;
 	cmd.param1 = port;
-	cmd.param2 = timeout;
 	return bce_vhci_command_queue_execute(q, &cmd, &res,
 					      BCE_VHCI_CMD_TIMEOUT_SHORT);
 }
@@ -163,7 +163,7 @@ static inline int bce_vhci_cmd_port_reset(struct bce_vhci_command_queue *q,
 static inline int bce_vhci_cmd_port_disable(struct bce_vhci_command_queue *q,
 					    bce_vhci_port_t port)
 {
-	struct bce_vhci_message cmd, res;
+	struct bce_vhci_message cmd = {}, res;
 
 	cmd.cmd = BCE_VHCI_CMD_PORT_DISABLE;
 	cmd.param1 = port;
@@ -176,7 +176,7 @@ static inline int bce_vhci_cmd_port_status(struct bce_vhci_command_queue *q,
 					   u32 clear_flags, u32 *res_status)
 {
 	int status;
-	struct bce_vhci_message cmd, res;
+	struct bce_vhci_message cmd = {}, res;
 
 	cmd.cmd = BCE_VHCI_CMD_PORT_STATUS;
 	cmd.param1 = port;
@@ -193,7 +193,7 @@ static inline int bce_vhci_cmd_device_create(struct bce_vhci_command_queue *q,
 					     bce_vhci_device_t *dev)
 {
 	int status;
-	struct bce_vhci_message cmd, res;
+	struct bce_vhci_message cmd = {}, res;
 
 	cmd.cmd = BCE_VHCI_CMD_DEVICE_CREATE;
 	cmd.param1 = port;
@@ -207,7 +207,7 @@ static inline int bce_vhci_cmd_device_create(struct bce_vhci_command_queue *q,
 static inline int bce_vhci_cmd_device_destroy(struct bce_vhci_command_queue *q,
 					      bce_vhci_device_t dev)
 {
-	struct bce_vhci_message cmd, res;
+	struct bce_vhci_message cmd = {}, res;
 
 	cmd.cmd = BCE_VHCI_CMD_DEVICE_DESTROY;
 	cmd.param1 = dev;
@@ -220,7 +220,7 @@ bce_vhci_cmd_endpoint_create(struct bce_vhci_command_queue *q,
 			     bce_vhci_device_t dev,
 			     struct usb_endpoint_descriptor *desc)
 {
-	struct bce_vhci_message cmd, res;
+	struct bce_vhci_message cmd = {}, res;
 	int endpoint_type = usb_endpoint_type(desc);
 	int maxp = usb_endpoint_maxp(desc);
 	int maxp_burst = usb_endpoint_maxp_mult(desc) * maxp;
@@ -242,7 +242,7 @@ static inline int
 bce_vhci_cmd_endpoint_destroy(struct bce_vhci_command_queue *q,
 			      bce_vhci_device_t dev, u8 endpoint)
 {
-	struct bce_vhci_message cmd, res;
+	struct bce_vhci_message cmd = {}, res;
 
 	cmd.cmd = BCE_VHCI_CMD_ENDPOINT_DESTROY;
 	cmd.param1 = dev | (endpoint << 8);
@@ -257,14 +257,15 @@ bce_vhci_cmd_endpoint_set_state(struct bce_vhci_command_queue *q,
 				enum bce_vhci_endpoint_state *ret_state)
 {
 	int status;
-	struct bce_vhci_message cmd, res;
+	struct bce_vhci_message cmd = {}, res;
 
 	cmd.cmd = BCE_VHCI_CMD_ENDPOINT_SET_STATE;
 	cmd.param1 = dev | (endpoint << 8);
 	cmd.param2 = (u64)new_state;
 	status = bce_vhci_command_queue_execute(q, &cmd, &res,
 						BCE_VHCI_CMD_TIMEOUT_SHORT);
-	if (status != BCE_VHCI_INTERNAL_ERROR && status != BCE_VHCI_NO_POWER)
+	/* the T2 also returns the state when it refuses */
+	if (!status || status == -EREMOTEIO)
 		*ret_state = (enum bce_vhci_endpoint_state)res.param2;
 	return status;
 }
@@ -273,7 +274,7 @@ static inline int bce_vhci_cmd_endpoint_reset(struct bce_vhci_command_queue *q,
 					      bce_vhci_device_t dev,
 					      u8 endpoint)
 {
-	struct bce_vhci_message cmd, res;
+	struct bce_vhci_message cmd = {}, res;
 
 	cmd.cmd = BCE_VHCI_CMD_ENDPOINT_RESET;
 	cmd.param1 = dev | (endpoint << 8);

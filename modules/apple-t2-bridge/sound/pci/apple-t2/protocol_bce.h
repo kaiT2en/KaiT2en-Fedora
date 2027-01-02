@@ -84,7 +84,7 @@ int __t2audio_send_cmd_sync(struct t2audio_bce *b, struct t2audio_send_ctx *ctx,
 #define t2audio_send_cmd_sync(a, ctx, reply, tout, fn, ...)              \
 	({                                                               \
 		(ctx)->timeout = msecs_to_jiffies(tout);                 \
-		(ctx)->status =                                          \
+		(ctx)->status = !(reply)->data ? -ENOMEM :               \
 			__t2audio_send_prepare(&(a)->bcem, (ctx), NULL); \
 		if (!(ctx)->status) {                                    \
 			fn(&(ctx)->msg, ##__VA_ARGS__);                  \

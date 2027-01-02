@@ -43,21 +43,21 @@ static void t2audio_free_dev(struct t2audio_subdevice *sdev);
 static void t2audio_reset_stream(struct t2audio_stream *stream);
 static void t2audio_reset_streams(struct t2audio_device *a);
 static void t2audio_resume_work(struct work_struct *ws);
-static int t2audio_debugfs_init(struct t2audio_device *a);
+static void t2audio_debugfs_init(struct t2audio_device *a);
 
 static int t2audio_probe(struct pci_dev *dev, const struct pci_device_id *id)
 {
 	struct t2audio_device *t2audio = NULL;
 	struct t2audio_subdevice *sdev = NULL;
-	int status = 0;
+	int status;
 	u32 cfg;
 
-	if (pci_enable_device(dev))
-		return -ENODEV;
-	if (pci_request_regions(dev, KBUILD_MODNAME)) {
-		status = -ENODEV;
+	status = pcim_enable_device(dev);
+	if (status)
+		return status;
+	status = pcim_request_all_regions(dev, KBUILD_MODNAME);
+	if (status)
 		goto fail;
-	}
 	pci_set_master(dev);
 
 	t2audio = kzalloc_obj(*t2audio);
@@ -112,16 +112,19 @@ static int t2audio_probe(struct pci_dev *dev, const struct pci_device_id *id)
 	if (IS_ERR_OR_NULL(t2audio->reg_mem_bs) ||
 	    IS_ERR_OR_NULL(t2audio->reg_mem_cfg)) {
 		dev_err(&dev->dev, "failed to map BARs\n");
+		status = -ENOMEM;
 		goto fail;
 	}
 
-	if (t2audio_bce_init(t2audio)) {
+	status = t2audio_bce_init(t2audio);
+	if (status) {
 		dev_err(&dev->dev, "failed to create the bridge queues\n");
 		goto fail;
 	}
 
-	if (snd_card_new(t2audio->dev, t2audio_alsa_index, t2audio_alsa_id,
-			 THIS_MODULE, 0, &t2audio->card)) {
+	status = snd_card_new(t2audio->dev, t2audio_alsa_index, t2audio_alsa_id,
+			      THIS_MODULE, 0, &t2audio->card);
+	if (status) {
 		dev_err(&dev->dev, "failed to create the ALSA card\n");
 		goto fail;
 	}
@@ -132,21 +135,19 @@ static int t2audio_probe(struct pci_dev *dev, const struct pci_device_id *id)
 	/* PCM devices without a fixed number in t2audio_alsa_id_mappings */
 	t2audio->next_alsa_id = 100;
 
-	if (t2audio_init_cmd(t2audio)) {
+	status = t2audio_init_cmd(t2audio);
+	if (status) {
 		dev_err(&dev->dev, "failed to enumerate the audio devices\n");
 		goto fail_snd;
 	}
 
-	if (t2audio_init_bs(t2audio)) {
+	status = t2audio_init_bs(t2audio);
+	if (status) {
 		dev_err(&dev->dev, "failed to map the BufferStruct\n");
 		goto fail_snd;
 	}
 
-	status = t2audio_debugfs_init(t2audio);
-	if (status) {
-		dev_err(&dev->dev, "failed to create debugfs: %d\n", status);
-		goto fail_snd;
-	}
+	t2audio_debugfs_init(t2audio);
 
 	status = t2audio_cmd_set_remote_access(t2audio,
 					       T2AUDIO_REMOTE_ACCESS_ON);
@@ -155,16 +156,12 @@ static int t2audio_probe(struct pci_dev *dev, const struct pci_device_id *id)
 		goto fail_snd;
 	}
 
-	if (snd_card_register(t2audio->card)) {
-		dev_err(&dev->dev, "failed to register the ALSA card\n");
-		goto fail_snd;
-	}
-
 	list_for_each_entry(sdev, &t2audio->subdevice_list, list) {
 		struct t2audio_buffer_struct_device *dev =
 			&t2audio->bs->devices[sdev->buf_id];
 
 		if (sdev->out_stream_cnt == 1 &&
+		    sdev->out_streams[0].alsa_hw_desc &&
 		    !strcmp(dev->name, "Speaker")) {
 			struct snd_pcm_hardware *hw =
 				sdev->out_streams[0].alsa_hw_desc;
@@ -175,6 +172,13 @@ static int t2audio_probe(struct pci_dev *dev, const struct pci_device_id *id)
 				 hw->channels_min);
 		}
 	}
+
+	status = snd_card_register(t2audio->card);
+	if (status) {
+		dev_err(&dev->dev, "failed to register the ALSA card\n");
+		goto fail_snd;
+	}
+
 	return 0;
 
 fail_snd:
@@ -200,11 +204,6 @@ fail:
 		kfree(t2audio);
 	}
 
-	pci_release_regions(dev);
-	pci_disable_device(dev);
-
-	if (!status)
-		status = -EINVAL;
 	return status;
 }
 
@@ -230,9 +229,6 @@ static void t2audio_remove(struct pci_dev *dev)
 	t2audio_bce_exit(t2audio);
 	pci_iounmap(dev, t2audio->reg_mem_bs);
 	pci_iounmap(dev, t2audio->reg_mem_cfg);
-	pci_free_irq_vectors(dev);
-	pci_release_regions(dev);
-	pci_disable_device(dev);
 	kfree(t2audio);
 }
 
@@ -438,6 +434,8 @@ static void t2audio_init_dev(struct t2audio_device *a,
 	char *uid;
 
 	sdev = kzalloc_obj(*sdev);
+	if (!sdev)
+		goto fail;
 
 	if (t2audio_cmd_get_property(a, &buf, dev_id, dev_id,
 				     t2audio_prop(T2AUDIO_PROP_SCOPE_GLOBAL,
@@ -855,28 +853,11 @@ static const struct file_operations t2audio_debugfs_buffer_struct_fops = {
 	.llseek = default_llseek,
 };
 
-static int t2audio_debugfs_init(struct t2audio_device *a)
+static void t2audio_debugfs_init(struct t2audio_device *a)
 {
-	struct dentry *file;
-	int status;
-
 	a->debugfs_dir = debugfs_create_dir(KBUILD_MODNAME, NULL);
-	if (IS_ERR_OR_NULL(a->debugfs_dir)) {
-		status = a->debugfs_dir ? PTR_ERR(a->debugfs_dir) : -ENOMEM;
-		a->debugfs_dir = NULL;
-		return status;
-	}
-
-	file = debugfs_create_file("buffer_struct", 0400, a->debugfs_dir, a,
-				   &t2audio_debugfs_buffer_struct_fops);
-	if (IS_ERR_OR_NULL(file)) {
-		status = file ? PTR_ERR(file) : -ENOMEM;
-		debugfs_remove_recursive(a->debugfs_dir);
-		a->debugfs_dir = NULL;
-		return status;
-	}
-
-	return 0;
+	debugfs_create_file("buffer_struct", 0400, a->debugfs_dir, a,
+			    &t2audio_debugfs_buffer_struct_fops);
 }
 
 static void t2audio_init_bs_stream(struct t2audio_device *a,
@@ -911,7 +892,8 @@ static void t2audio_init_bs_stream(struct t2audio_device *a,
 
 	if (strm->buffer_cnt == 1) {
 		strm->alsa_hw_desc = kmalloc_obj(*strm->alsa_hw_desc);
-		if (t2audio_create_hw_info(&strm->desc, strm->alsa_hw_desc,
+		if (!strm->alsa_hw_desc ||
+		    t2audio_create_hw_info(&strm->desc, strm->alsa_hw_desc,
 					   strm->buffers[0].size)) {
 			kfree(strm->alsa_hw_desc);
 			strm->alsa_hw_desc = NULL;
@@ -982,7 +964,8 @@ static void t2audio_init_bs_stream_host(struct t2audio_device *a,
 	strm->buffers[0].type = T2AUDIO_DMA_BUF_COHERENT;
 
 	strm->alsa_hw_desc = kmalloc_obj(*strm->alsa_hw_desc);
-	if (t2audio_create_hw_info(&strm->desc, strm->alsa_hw_desc,
+	if (!strm->alsa_hw_desc ||
+	    t2audio_create_hw_info(&strm->desc, strm->alsa_hw_desc,
 				   strm->buffers[0].size)) {
 		kfree(strm->alsa_hw_desc);
 		strm->alsa_hw_desc = NULL;
@@ -1080,6 +1063,8 @@ void t2audio_handle_prop_change(struct t2audio_device *a,
 	struct t2audio_prop_change_work_struct *work;
 
 	work = kmalloc_obj(*work);
+	if (!work)
+		return;
 	work->a = a;
 	INIT_WORK(&work->ws, t2audio_handle_prop_change_work);
 	t2audio_msg_read_property_changed(msg, &work->dev, &work->obj,

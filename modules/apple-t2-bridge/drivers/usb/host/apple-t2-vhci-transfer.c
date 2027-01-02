@@ -30,17 +30,16 @@ static void bce_vhci_urb_free(struct bce_vhci_urb *urb);
 static void bce_vhci_transfer_queue_reset_w(struct work_struct *work);
 static void bce_vhci_transfer_queue_cancel_w(struct work_struct *work);
 
-void bce_vhci_create_transfer_queue(struct bce_vhci *vhci,
-				    struct bce_vhci_transfer_queue *q,
-				    struct usb_host_endpoint *endp,
-				    bce_vhci_device_t dev_addr,
-				    enum dma_data_direction dir)
+int bce_vhci_create_transfer_queue(struct bce_vhci *vhci,
+				   struct bce_vhci_transfer_queue *q,
+				   struct usb_host_endpoint *endp,
+				   bce_vhci_device_t dev_addr,
+				   enum dma_data_direction dir)
 {
 	char name[0x21];
 
 	INIT_LIST_HEAD(&q->evq);
 	INIT_LIST_HEAD(&q->giveback_urb_list);
-	INIT_LIST_HEAD(&q->cancel_urb_list);
 	spin_lock_init(&q->urb_lock);
 	mutex_init(&q->pause_lock);
 	init_waitqueue_head(&q->sq_out_wait_queue);
@@ -58,6 +57,8 @@ void bce_vhci_create_transfer_queue(struct bce_vhci *vhci,
 		q->max_active_requests = BCE_VHCI_BULK_MAX_ACTIVE_URBS;
 	q->remaining_active_requests = q->max_active_requests;
 	q->cq = apple_bce_cq_create(vhci->bce, 0x100);
+	if (!q->cq)
+		return -ENOMEM;
 	INIT_WORK(&q->w_reset, bce_vhci_transfer_queue_reset_w);
 	INIT_WORK(&q->w_cancel, bce_vhci_transfer_queue_cancel_w);
 	q->sq_in = NULL;
@@ -67,6 +68,8 @@ void bce_vhci_create_transfer_queue(struct bce_vhci *vhci,
 		q->sq_in = apple_bce_sq_create(
 			vhci->bce, q->cq, name, 0x100, DMA_FROM_DEVICE,
 			bce_vhci_transfer_queue_completion, q);
+		if (!q->sq_in)
+			goto fail;
 	}
 	q->sq_out = NULL;
 	if (dir == DMA_TO_DEVICE || dir == DMA_BIDIRECTIONAL) {
@@ -75,7 +78,16 @@ void bce_vhci_create_transfer_queue(struct bce_vhci *vhci,
 		q->sq_out = apple_bce_sq_create(
 			vhci->bce, q->cq, name, 0x100, DMA_TO_DEVICE,
 			bce_vhci_transfer_queue_completion, q);
+		if (!q->sq_out)
+			goto fail;
 	}
+	return 0;
+
+fail:
+	if (q->sq_in)
+		apple_bce_sq_destroy(q->sq_in);
+	apple_bce_cq_destroy(q->cq);
+	return -ENOMEM;
 }
 
 void bce_vhci_destroy_transfer_queue(struct bce_vhci *vhci,
@@ -95,7 +107,7 @@ void bce_vhci_destroy_transfer_queue(struct bce_vhci *vhci,
 static inline bool
 bce_vhci_transfer_queue_can_init_urb(struct bce_vhci_transfer_queue *q)
 {
-	return q->remaining_active_requests > 0;
+	return q->active && q->remaining_active_requests > 0;
 }
 
 static bool
@@ -249,6 +261,9 @@ bce_vhci_transfer_queue_deliver_pending(struct bce_vhci_transfer_queue *q)
 	struct urb *urb;
 	struct bce_vhci_list_message *lm;
 
+	if (!q->active)
+		return;
+
 	while (!list_empty(&q->endp->urb_list) && !list_empty(&q->evq)) {
 		urb = list_first_entry(&q->endp->urb_list, struct urb,
 				       urb_list);
@@ -302,16 +317,12 @@ void bce_vhci_transfer_queue_event(struct bce_vhci_transfer_queue *q,
 	/* Paused queues may still complete in-flight work but must not deliver new work. */
 	if (!q->active) {
 		/*
-		 * Ports are resumed before their endpoint queues.  bridgeOS may send
-		 * a fresh transfer window as soon as the port becomes active, so keep
-		 * that request until the system-resume owner reactivates the queue.
-		 * Dropping it leaves bulk OUT users such as cdc_ncm waiting forever.
-		 * Internal recovery only needs this treatment for EP0.
+		 * The T2 repeats its open transfer requests before it answers
+		 * the resume command. Keep them until the queue is active,
+		 * dropping them leaves bulk OUT users such as cdc_ncm waiting
+		 * forever.
 		 */
-		if (msg->cmd == BCE_VHCI_CMD_TRANSFER_REQUEST &&
-		    ((q->paused_by & BCE_VHCI_PAUSE_SUSPEND) ||
-		     (bce_vhci_transfer_queue_is_ep0(q) &&
-		      (q->paused_by & BCE_VHCI_PAUSE_INTERNAL_WQ)))) {
+		if (msg->cmd == BCE_VHCI_CMD_TRANSFER_REQUEST && q->paused_by) {
 			bce_vhci_transfer_queue_log_event(
 				q, msg, "defer-inactive-resume");
 			if (!bce_vhci_transfer_queue_defer_event(q, msg))
@@ -379,6 +390,7 @@ static void bce_vhci_transfer_queue_completion(struct apple_bce_sq *sq)
 			if (is_sq_out &&
 			    atomic_dec_if_positive(&q->sq_out_pending) == 0)
 				wake_up(&q->sq_out_wait_queue);
+			apple_bce_sq_complete(sq);
 			continue;
 		}
 		urb = list_first_entry(&q->endp->urb_list, struct urb,
@@ -397,7 +409,7 @@ static void bce_vhci_transfer_queue_completion(struct apple_bce_sq *sq)
 int bce_vhci_transfer_queue_do_pause(struct bce_vhci_transfer_queue *q)
 {
 	unsigned long flags;
-	int status;
+	int status, flush_status;
 	u8 endp_addr = (u8)(q->endp->desc.bEndpointAddress & 0x8F);
 	int pending;
 	long timeout;
@@ -413,13 +425,10 @@ int bce_vhci_transfer_queue_do_pause(struct bce_vhci_transfer_queue *q)
 				q->sq_out_wait_queue,
 				atomic_read(&q->sq_out_pending) == 0,
 				msecs_to_jiffies(2000));
-			if (!timeout && atomic_read(&q->sq_out_pending) > 0) {
-				status = -ETIMEDOUT;
+			if (!timeout && atomic_read(&q->sq_out_pending) > 0)
 				pr_err("[%02x] pause timeout waiting for %d outputs\n",
 				       q->endp_addr,
 				       atomic_read(&q->sq_out_pending));
-				goto restore_active;
-			}
 		}
 	}
 	bce_vhci_transfer_queue_remove_pending(q);
@@ -427,35 +436,22 @@ int bce_vhci_transfer_queue_do_pause(struct bce_vhci_transfer_queue *q)
 						 endp_addr,
 						 BCE_VHCI_ENDPOINT_PAUSED,
 						 &q->state);
-	if (status)
-		goto restore_active;
-	if (q->state != BCE_VHCI_ENDPOINT_PAUSED) {
+	if (status == -EREMOTEIO && q->state == BCE_VHCI_ENDPOINT_STALLED)
+		status = 0;
+	else if (!status && q->state != BCE_VHCI_ENDPOINT_PAUSED)
 		status = -EINVAL;
-		goto restore_active;
-	}
+
+	/* URBs are given back even if the pause failed, so always flush */
 	if (q->sq_in) {
-		status = apple_bce_sq_flush(q->sq_in);
-		if (status)
-			goto restore_endpoint;
+		flush_status = apple_bce_sq_flush(q->sq_in);
+		if (!status)
+			status = flush_status;
 	}
 	if (q->sq_out) {
-		status = apple_bce_sq_flush(q->sq_out);
-		if (status)
-			goto restore_endpoint;
+		flush_status = apple_bce_sq_flush(q->sq_out);
+		if (!status)
+			status = flush_status;
 	}
-	return 0;
-
-restore_endpoint:
-	if (bce_vhci_transfer_queue_do_resume(q))
-		pr_err("[%02x] failed to restore endpoint after pause error\n",
-		       q->endp_addr);
-	return status;
-
-restore_active:
-	spin_lock_irqsave(&q->urb_lock, flags);
-	q->active = true;
-	bce_vhci_transfer_queue_deliver_pending(q);
-	spin_unlock_irqrestore(&q->urb_lock, flags);
 	return status;
 }
 
@@ -479,6 +475,9 @@ int bce_vhci_transfer_queue_do_resume(struct bce_vhci_transfer_queue *q)
 						 endp_addr,
 						 BCE_VHCI_ENDPOINT_ACTIVE,
 						 &q->state);
+	/* still halted, wait for usb_clear_halt() */
+	if (status == -EREMOTEIO && q->state == BCE_VHCI_ENDPOINT_STALLED)
+		return 0;
 	if (status) {
 		pr_warn("tq resume set-active failed dev=%u port=%d ep=%02x status=%d ret_state=%u active=%u paused_by=%x stalled=%u\n",
 			q->dev_addr, bce_vhci_transfer_queue_port(q),
@@ -527,8 +526,7 @@ int bce_vhci_transfer_queue_pause(struct bce_vhci_transfer_queue *q,
 	if ((q->paused_by & src) != src) {
 		if (!q->paused_by)
 			ret = bce_vhci_transfer_queue_do_pause(q);
-		if (!ret)
-			q->paused_by |= src;
+		q->paused_by |= src;
 	}
 	if (bce_vhci_transfer_queue_is_ep0(q) || ret)
 		pr_debug(
@@ -571,11 +569,28 @@ int bce_vhci_transfer_queue_resume(struct bce_vhci_transfer_queue *q,
 	return ret;
 }
 
-static void bce_vhci_transfer_queue_reset_w(struct work_struct *work)
+/* Fail the first URB, so that its driver calls usb_clear_halt(). */
+static void
+bce_vhci_transfer_queue_report_halt(struct bce_vhci_transfer_queue *q)
+{
+	struct bce_vhci_urb *vurb;
+	struct urb *urb;
+
+	list_for_each_entry(urb, &q->endp->urb_list, urb_list) {
+		vurb = urb->hcpriv;
+		/* the cancel work completes a cancelled URB */
+		if (urb->unlinked)
+			continue;
+		urb->actual_length = vurb->receive_offset;
+		bce_vhci_urb_complete(vurb, -EPIPE);
+		break;
+	}
+}
+
+static void bce_vhci_transfer_queue_reset(struct bce_vhci_transfer_queue *q)
 {
 	unsigned long flags;
-	struct bce_vhci_transfer_queue *q =
-		container_of(work, struct bce_vhci_transfer_queue, w_reset);
+	int status;
 
 	mutex_lock(&q->pause_lock);
 	spin_lock_irqsave(&q->urb_lock, flags);
@@ -603,19 +618,31 @@ static void bce_vhci_transfer_queue_reset_w(struct work_struct *work)
 		apple_bce_sq_flush(q->sq_out);
 	pr_debug("tq reset command dev=%u port=%d ep=%02x\n", q->dev_addr,
 		 bce_vhci_transfer_queue_port(q), q->endp_addr);
-	bce_vhci_cmd_endpoint_reset(&q->vhci->cq, q->dev_addr,
-				    (u8)(q->endp->desc.bEndpointAddress &
-					 0x8F));
+	status = bce_vhci_cmd_endpoint_reset(&q->vhci->cq, q->dev_addr,
+					     q->endp_addr);
 	spin_lock_irqsave(&q->urb_lock, flags);
-	q->stalled = false;
+	/* refused until the halt is cleared on the device */
+	if (!status)
+		q->stalled = false;
+	else
+		bce_vhci_transfer_queue_report_halt(q);
 	spin_unlock_irqrestore(&q->urb_lock, flags);
 	mutex_unlock(&q->pause_lock);
 	bce_vhci_transfer_queue_resume(q, BCE_VHCI_PAUSE_INTERNAL_WQ);
+	bce_vhci_transfer_queue_giveback(q);
 	pr_debug(
 		"tq reset done dev=%u port=%d ep=%02x active=%u paused_by=%x stalled=%u state=%u remaining=%u\n",
 		q->dev_addr, bce_vhci_transfer_queue_port(q), q->endp_addr,
 		q->active, q->paused_by, q->stalled, q->state,
 		q->remaining_active_requests);
+}
+
+static void bce_vhci_transfer_queue_reset_w(struct work_struct *work)
+{
+	struct bce_vhci_transfer_queue *q =
+		container_of(work, struct bce_vhci_transfer_queue, w_reset);
+
+	bce_vhci_transfer_queue_reset(q);
 }
 
 static void bce_vhci_transfer_queue_cancel_w(struct work_struct *work)
@@ -624,46 +651,34 @@ static void bce_vhci_transfer_queue_cancel_w(struct work_struct *work)
 	struct bce_vhci_transfer_queue *q =
 		container_of(work, struct bce_vhci_transfer_queue, w_cancel);
 	struct bce_vhci_urb *vurb;
-	struct urb *urb;
-	int status;
-	bool was_active;
+	struct urb *urb, *urbt;
+	bool reset = false;
 
-	for (;;) {
-		spin_lock_irqsave(&q->urb_lock, flags);
-		if (list_empty(&q->cancel_urb_list)) {
-			spin_unlock_irqrestore(&q->urb_lock, flags);
-			return;
-		}
+	/*
+	 * Completions don't name their URB, so pause before taking a cancelled
+	 * URB off the list. This talks to bridgeOS and may sleep.
+	 */
+	bce_vhci_transfer_queue_pause(q, BCE_VHCI_PAUSE_INTERNAL_WQ);
 
-		vurb = list_first_entry(&q->cancel_urb_list,
-					struct bce_vhci_urb, cancel_list);
-		list_del_init(&vurb->cancel_list);
-		urb = vurb->urb;
-		status = vurb->cancel_status;
-		was_active = vurb->cancel_was_active;
-		spin_unlock_irqrestore(&q->urb_lock, flags);
-
-		/* Endpoint pause talks to bridgeOS and may sleep. */
-		if (was_active) {
-			bce_vhci_transfer_queue_pause(
-				q, BCE_VHCI_PAUSE_INTERNAL_WQ);
-		}
-
-		spin_lock_irqsave(&q->urb_lock, flags);
-		if (was_active)
-			++q->remaining_active_requests;
-		usb_hcd_unlink_urb_from_ep(q->vhci->hcd, urb);
-		urb->hcpriv = NULL;
-		spin_unlock_irqrestore(&q->urb_lock, flags);
-
-		if (was_active)
-			bce_vhci_transfer_queue_resume(
-				q, BCE_VHCI_PAUSE_INTERNAL_WQ);
-
-		usb_hcd_giveback_urb(q->vhci->hcd, urb, status);
-
-		bce_vhci_urb_free(vurb);
+	spin_lock_irqsave(&q->urb_lock, flags);
+	list_for_each_entry_safe(urb, urbt, &q->endp->urb_list, urb_list) {
+		if (!urb->unlinked)
+			continue;
+		vurb = urb->hcpriv;
+		urb->actual_length = vurb->receive_offset;
+		bce_vhci_urb_complete(vurb, urb->unlinked);
+		/* the T2 only drops a started control transfer on a reset */
+		reset = bce_vhci_transfer_queue_is_ep0(q);
 	}
+	if (reset)
+		q->stalled = true;
+	spin_unlock_irqrestore(&q->urb_lock, flags);
+	bce_vhci_transfer_queue_giveback(q);
+
+	if (reset)
+		bce_vhci_transfer_queue_reset(q);
+	else
+		bce_vhci_transfer_queue_resume(q, BCE_VHCI_PAUSE_INTERNAL_WQ);
 }
 
 void bce_vhci_transfer_queue_request_reset(struct bce_vhci_transfer_queue *q)
@@ -686,8 +701,7 @@ bce_vhci_transfer_queue_init_pending_urbs(struct bce_vhci_transfer_queue *q)
 	}
 }
 
-static int bce_vhci_urb_data_start(struct bce_vhci_urb *urb,
-				   unsigned long *timeout);
+static int bce_vhci_urb_data_start(struct bce_vhci_urb *urb);
 
 static bool bce_vhci_urb_uses_sg(struct bce_vhci_urb *urb)
 {
@@ -748,7 +762,6 @@ int bce_vhci_urb_create(struct bce_vhci_transfer_queue *q, struct urb *urb,
 	vurb->urb = urb;
 	vurb->dir = usb_urb_dir_in(urb) ? DMA_FROM_DEVICE : DMA_TO_DEVICE;
 	vurb->is_control = is_control;
-	INIT_LIST_HEAD(&vurb->cancel_list);
 	status = bce_vhci_urb_init_sg_segments(vurb, mem_flags);
 	if (status) {
 		urb->hcpriv = NULL;
@@ -812,7 +825,7 @@ static int bce_vhci_urb_init(struct bce_vhci_urb *vurb)
 	if (vurb->is_control)
 		vurb->state = BCE_VHCI_URB_CONTROL_WAITING_FOR_SETUP_REQUEST;
 	else
-		status = bce_vhci_urb_data_start(vurb, NULL);
+		status = bce_vhci_urb_data_start(vurb);
 
 	if (!status)
 		--vurb->q->remaining_active_requests;
@@ -850,13 +863,13 @@ static int bce_vhci_urb_fail_data_transfer(struct bce_vhci_urb *urb, int status)
 int bce_vhci_urb_request_cancel(struct bce_vhci_transfer_queue *q,
 				struct urb *urb, int status)
 {
+	struct usb_hcd *hcd = q->vhci->hcd;
 	struct bce_vhci_urb *vurb;
 	unsigned long flags;
 	int ret;
-	enum bce_vhci_urb_state old_state;
 
 	spin_lock_irqsave(&q->urb_lock, flags);
-	ret = usb_hcd_check_unlink_urb(q->vhci->hcd, urb, status);
+	ret = usb_hcd_check_unlink_urb(hcd, urb, status);
 	if (ret) {
 		spin_unlock_irqrestore(&q->urb_lock, flags);
 		return ret;
@@ -868,23 +881,22 @@ int bce_vhci_urb_request_cancel(struct bce_vhci_transfer_queue *q,
 		return -ENOENT;
 	}
 
-	old_state = vurb->state;
 	bce_vhci_urb_log_control(vurb, "cancel-request");
 
-	if (old_state == BCE_VHCI_URB_CANCELLED) {
+	if (vurb->state == BCE_VHCI_URB_INIT_PENDING) {
+		/* the T2 doesn't know this URB yet */
+		usb_hcd_unlink_urb_from_ep(hcd, urb);
+		urb->hcpriv = NULL;
+		bce_vhci_urb_free(vurb);
 		spin_unlock_irqrestore(&q->urb_lock, flags);
-		pr_debug("URB %p is already cancelled, skipping\n", urb);
+		usb_hcd_giveback_urb(hcd, urb, status);
 		return 0;
 	}
 
-	vurb->state = BCE_VHCI_URB_CANCELLED;
-	vurb->cancel_status = status;
-	vurb->cancel_was_active = old_state != BCE_VHCI_URB_INIT_PENDING;
-
-	if (list_empty(&vurb->cancel_list))
-		list_add_tail(&vurb->cancel_list, &q->cancel_urb_list);
-	spin_unlock_irqrestore(&q->urb_lock, flags);
+	/* don't start another URB, the cancel work would interrupt it */
+	q->active = false;
 	queue_work(q->vhci->tq_state_wq, &q->w_cancel);
+	spin_unlock_irqrestore(&q->urb_lock, flags);
 
 	return 0;
 }
@@ -916,6 +928,10 @@ static int bce_vhci_urb_continue_in(struct bce_vhci_urb *urb)
 	unsigned long timeout = 0;
 	int status;
 
+	/* the flush could miss it, bce_vhci_urb_resume() submits the rest */
+	if (!urb->q->active)
+		return 0;
+
 	if (apple_bce_sq_reserve(urb->q->sq_in, &timeout))
 		return -EPIPE;
 
@@ -931,24 +947,37 @@ static int bce_vhci_urb_continue_in(struct bce_vhci_urb *urb)
 	return 0;
 }
 
-static int bce_vhci_urb_data_transfer_in(struct bce_vhci_urb *urb,
-					 unsigned long *timeout)
+static struct bce_vhci_message_queue *
+bce_vhci_urb_request_queue(struct bce_vhci_urb *urb)
 {
+	struct bce_vhci *vhci = urb->q->vhci;
+
+	if (usb_endpoint_xfer_int(&urb->urb->ep->desc))
+		return &vhci->msg_interrupt;
+	return &vhci->msg_asynchronous;
+}
+
+static int bce_vhci_urb_data_transfer_in(struct bce_vhci_urb *urb)
+{
+	struct bce_vhci_message_queue *mq = bce_vhci_urb_request_queue(urb);
 	struct bce_vhci_message msg;
 	u32 request_length;
 	int reservation1, reservation2 = -EFAULT;
 	int status;
 
-	/* The firmware request and the inbound DMA submission must be queued as a pair. */
-	reservation1 = apple_bce_sq_reserve(urb->q->vhci->msg_asynchronous.sq,
-					    timeout);
+	/* the flush could miss it, bce_vhci_urb_resume() submits it later */
+	if (!urb->q->active) {
+		urb->state = BCE_VHCI_URB_WAITING_FOR_COMPLETION;
+		return 0;
+	}
+
+	reservation1 = apple_bce_sq_reserve(mq->sq, NULL);
 	if (!reservation1)
-		reservation2 = apple_bce_sq_reserve(urb->q->sq_in, timeout);
+		reservation2 = apple_bce_sq_reserve(urb->q->sq_in, NULL);
 	if (reservation1 || reservation2) {
 		pr_err("Failed to reserve a submission for URB data transfer\n");
 		if (!reservation1)
-			apple_bce_sq_unreserve(
-				urb->q->vhci->msg_asynchronous.sq);
+			apple_bce_sq_unreserve(mq->sq);
 		return -ENOMEM;
 	}
 
@@ -957,20 +986,20 @@ static int bce_vhci_urb_data_transfer_in(struct bce_vhci_urb *urb,
 	status = bce_vhci_urb_prepare_in_submission(urb, request_length);
 	if (status) {
 		apple_bce_sq_unreserve(urb->q->sq_in);
-		apple_bce_sq_unreserve(urb->q->vhci->msg_asynchronous.sq);
+		apple_bce_sq_unreserve(mq->sq);
 		pr_err("[%02x] failed to prepare SG IN submission: %d\n",
 		       urb->q->endp_addr, status);
 		return status;
 	}
 
-	spin_lock(&urb->q->vhci->msg_asynchronous_lock);
+	spin_lock(&mq->lock);
 	msg.cmd = BCE_VHCI_CMD_TRANSFER_REQUEST;
 	msg.status = 0;
 	msg.param1 = ((urb->urb->ep->desc.bEndpointAddress & 0x8Fu) << 8) |
 		     urb->q->dev_addr;
 	msg.param2 = request_length;
-	bce_vhci_message_queue_write(&urb->q->vhci->msg_asynchronous, &msg);
-	spin_unlock(&urb->q->vhci->msg_asynchronous_lock);
+	bce_vhci_message_queue_write(mq, &msg);
+	spin_unlock(&mq->lock);
 
 	apple_bce_sq_submit(urb->q->sq_in);
 
@@ -978,8 +1007,7 @@ static int bce_vhci_urb_data_transfer_in(struct bce_vhci_urb *urb,
 	return 0;
 }
 
-static int bce_vhci_urb_data_start(struct bce_vhci_urb *urb,
-				   unsigned long *timeout)
+static int bce_vhci_urb_data_start(struct bce_vhci_urb *urb)
 {
 	if (urb->dir == DMA_TO_DEVICE) {
 		if (urb->urb->transfer_buffer_length > 0 ||
@@ -989,7 +1017,7 @@ static int bce_vhci_urb_data_start(struct bce_vhci_urb *urb,
 			urb->state = BCE_VHCI_URB_DATA_TRANSFER_COMPLETE;
 		return 0;
 	} else {
-		return bce_vhci_urb_data_transfer_in(urb, timeout);
+		return bce_vhci_urb_data_transfer_in(urb);
 	}
 }
 
@@ -1285,7 +1313,6 @@ bce_vhci_urb_control_transfer_completion(struct bce_vhci_urb *urb,
 					 struct apple_bce_completion *c)
 {
 	int status;
-	unsigned long timeout;
 
 	if (urb->state == BCE_VHCI_URB_CONTROL_WAITING_FOR_SETUP_COMPLETION) {
 		if (c->data_size != sizeof(struct usb_ctrlrequest))
@@ -1293,8 +1320,7 @@ bce_vhci_urb_control_transfer_completion(struct bce_vhci_urb *urb,
 			       urb->q->endp_addr, c->data_size,
 			       sizeof(struct usb_ctrlrequest));
 
-		timeout = 1000;
-		status = bce_vhci_urb_data_start(urb, &timeout);
+		status = bce_vhci_urb_data_start(urb);
 		if (status) {
 			bce_vhci_urb_complete(urb, status);
 			return -ENOENT;
@@ -1340,7 +1366,7 @@ static void bce_vhci_urb_resume(struct bce_vhci_urb *urb)
 		return;
 
 	if (urb->dir == DMA_FROM_DEVICE) {
-		status = bce_vhci_urb_data_transfer_in(urb, NULL);
+		status = bce_vhci_urb_data_transfer_in(urb);
 	} else {
 		/* The paused OUT submission was flushed; wait for a fresh window. */
 		urb->request_end = urb->receive_offset;

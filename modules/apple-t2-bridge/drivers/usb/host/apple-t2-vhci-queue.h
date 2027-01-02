@@ -45,6 +45,7 @@ struct bce_vhci_message_queue {
 	struct apple_bce_sq *sq;
 	struct bce_vhci_message *data;
 	dma_addr_t dma_addr;
+	spinlock_t lock;
 };
 
 typedef void (*bce_vhci_event_queue_callback)(struct bce_vhci_event_queue *q,
@@ -56,9 +57,11 @@ struct bce_vhci_event_queue {
 	dma_addr_t dma_addr;
 	bce_vhci_event_queue_callback cb;
 	struct completion queue_empty_completion;
+	bool paused;
 };
 
 struct bce_vhci_command_queue_completion {
+	struct bce_vhci_message *request;
 	struct bce_vhci_message *result;
 	struct completion completion;
 };
@@ -66,7 +69,7 @@ struct bce_vhci_command_queue_completion {
 struct bce_vhci_command_queue {
 	struct bce_vhci_message_queue *mq;
 	struct bce_vhci_command_queue_completion completion;
-	spinlock_t completion_lock; /* protects completion.result */
+	spinlock_t completion_lock; /* protects request and result */
 	struct mutex mutex; /* one command in flight */
 };
 
