@@ -156,12 +156,6 @@ static int t2audio_probe(struct pci_dev *dev, const struct pci_device_id *id)
 		goto fail_snd;
 	}
 
-	status = snd_card_register(t2audio->card);
-	if (status) {
-		dev_err(&dev->dev, "failed to register the ALSA card\n");
-		goto fail_snd;
-	}
-
 	list_for_each_entry(sdev, &t2audio->subdevice_list, list) {
 		struct t2audio_buffer_struct_device *dev =
 			&t2audio->bs->devices[sdev->buf_id];
@@ -178,6 +172,13 @@ static int t2audio_probe(struct pci_dev *dev, const struct pci_device_id *id)
 				 hw->channels_min);
 		}
 	}
+
+	status = snd_card_register(t2audio->card);
+	if (status) {
+		dev_err(&dev->dev, "failed to register the ALSA card\n");
+		goto fail_snd;
+	}
+
 	return 0;
 
 fail_snd:
