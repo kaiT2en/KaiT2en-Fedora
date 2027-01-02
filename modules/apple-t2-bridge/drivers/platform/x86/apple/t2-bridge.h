@@ -32,11 +32,22 @@ struct pci_dev;
 #define BCE_MB_TYPE		GENMASK_ULL(63, 58)
 #define BCE_MB_VALUE		GENMASK_ULL(57, 0)
 
+/*
+ * Mailbox messages. The protocol version and wake messages go together: macOS
+ * uses 0x0d and 0x1b, Windows uses 0x0c and 0x18.
+ *
+ * The T2 also accepts:
+ *   0x09  echo, returns the message unchanged
+ *   0x0a  protocol version, sent by the Mac's EFI firmware
+ *   0x14  suspend without saving state, no reply
+ *   0x15  resume after 0x14
+ *   0x16  shutdown, no reply
+ */
 enum bce_mb_type {
 	BCE_MB_REGISTER_COMMAND_SQ = 0x07,	/* to T2, value: DMA addr of bce_queue_memcfg */
 	BCE_MB_REGISTER_COMMAND_CQ = 0x08,	/* to T2, value: DMA addr of bce_queue_memcfg */
 	BCE_MB_REGISTER_COMMAND_QUEUE_REPLY = 0x0b,
-	BCE_MB_SET_FW_PROTOCOL_VERSION = 0x0c,	/* both directions, value: version */
+	BCE_MB_SET_FW_PROTOCOL_VERSION = 0x0d,	/* both directions, value: version */
 	BCE_MB_SAVE_STATE_AND_SLEEP = 0x17,	/* to T2, value: state buffer */
 	BCE_MB_SAVE_STATE_AND_SLEEP_GROW = 0x19, /* from T2, value: size needed */
 	BCE_MB_SAVE_RESTORE_STATE_COMPLETE = 0x1a,
