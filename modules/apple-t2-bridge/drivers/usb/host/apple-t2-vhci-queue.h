@@ -61,6 +61,7 @@ struct bce_vhci_event_queue {
 };
 
 struct bce_vhci_command_queue_completion {
+	struct bce_vhci_message *request;
 	struct bce_vhci_message *result;
 	struct completion completion;
 };
@@ -68,7 +69,7 @@ struct bce_vhci_command_queue_completion {
 struct bce_vhci_command_queue {
 	struct bce_vhci_message_queue *mq;
 	struct bce_vhci_command_queue_completion completion;
-	spinlock_t completion_lock; /* protects completion.result */
+	spinlock_t completion_lock; /* protects request and result */
 	struct mutex mutex; /* one command in flight */
 };
 

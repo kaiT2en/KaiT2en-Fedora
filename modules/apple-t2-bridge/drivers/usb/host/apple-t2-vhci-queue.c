@@ -248,10 +248,15 @@ void bce_vhci_command_queue_deliver_completion(
 	struct bce_vhci_command_queue_completion *c = &cq->completion;
 
 	spin_lock(&cq->completion_lock);
-	if (c->result) {
+	/* a late reply to an earlier command must not complete this one */
+	if (c->result && msg->cmd == (c->request->cmd | 0x8000) &&
+	    msg->param1 == c->request->param1) {
 		*c->result = *msg;
 		complete(&c->completion);
 		c->result = NULL;
+	} else {
+		pr_warn("unexpected reply cmd=%x p1=%x\n", msg->cmd,
+			msg->param1);
 	}
 	spin_unlock(&cq->completion_lock);
 }
@@ -272,6 +277,7 @@ static int __bce_vhci_command_queue_execute(struct bce_vhci_command_queue *cq,
 		return status;
 
 	spin_lock(&cq->completion_lock);
+	c->request = req;
 	c->result = res;
 	reinit_completion(&c->completion);
 	spin_unlock(&cq->completion_lock);
@@ -293,16 +299,9 @@ static int __bce_vhci_command_queue_execute(struct bce_vhci_command_queue *cq,
 			pr_err("Possible desync, cmd cancel timed out\n");
 			return -ETIMEDOUT;
 		}
-		if ((res->cmd & ~0x8000) == creq.cmd)
-			return -ETIMEDOUT;
 		/* The original reply arrived after the cancellation was queued. */
 	}
 
-	if ((res->cmd & ~0x8000) != req->cmd) {
-		pr_err("Possible desync, cmd reply mismatch req=%x, res=%x\n",
-		       req->cmd, res->cmd);
-		return -EIO;
-	}
 	if (res->status == BCE_VHCI_SUCCESS)
 		return 0;
 	return -EREMOTEIO;
