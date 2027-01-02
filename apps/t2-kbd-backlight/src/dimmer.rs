@@ -134,9 +134,14 @@ impl Dimmer {
                 if brightness > 0 {
                     self.restore = Some(brightness);
                     self.start_fade(now, brightness, 0);
-                } else {
+                } else if self.dimmed {
                     self.fade = None;
-                    self.dimmed = true;
+                } else {
+                    // Dark although nothing faded it out: the user turned
+                    // the backlight off. Keep it off on the next input
+                    // instead of fading back to an older level.
+                    self.fade = None;
+                    self.restore = None;
                 }
             }
             Err(error) => {
