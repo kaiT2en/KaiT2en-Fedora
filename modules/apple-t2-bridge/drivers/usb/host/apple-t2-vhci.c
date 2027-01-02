@@ -476,13 +476,10 @@ static void bce_vhci_teardown_device(struct bce_vhci *vhci, int port)
 
 	for (i = 0; i < 32; i++) {
 		if (dev->tq_mask & BIT(i)) {
-			if (!bce_vhci_transfer_queue_pause(
-				    &dev->tq[i], BCE_VHCI_PAUSE_SHUTDOWN))
-				bce_vhci_cmd_endpoint_destroy(
-					&vhci->cq, devid, dev->tq[i].endp_addr);
-			else
-				pr_warn("[%02x] pause not confirmed, skipping endpoint destroy\n",
-					dev->tq[i].endp_addr);
+			bce_vhci_transfer_queue_pause(&dev->tq[i],
+						      BCE_VHCI_PAUSE_SHUTDOWN);
+			bce_vhci_cmd_endpoint_destroy(&vhci->cq, devid,
+						      dev->tq[i].endp_addr);
 			if (dev->tq[i].endp)
 				dev->tq[i].endp->hcpriv = NULL;
 		}
@@ -784,13 +781,8 @@ static int bce_vhci_drop_endpoint(struct usb_hcd *hcd, struct usb_device *udev,
 		}
 	}
 
-	if (!bce_vhci_transfer_queue_pause(q, BCE_VHCI_PAUSE_SHUTDOWN))
-		bce_vhci_cmd_endpoint_destroy(&vhci->cq, devid,
-					      (u8)(endp->desc.bEndpointAddress &
-						   0x8Fu));
-	else
-		pr_warn("[%02x] pause not confirmed, skipping endpoint destroy\n",
-			(u8)(endp->desc.bEndpointAddress & 0x8Fu));
+	bce_vhci_transfer_queue_pause(q, BCE_VHCI_PAUSE_SHUTDOWN);
+	bce_vhci_cmd_endpoint_destroy(&vhci->cq, devid, q->endp_addr);
 	vdev->tq_mask &= ~BIT(endp_index);
 	flush_work(&vhci->w_fw_events);
 	bce_vhci_destroy_transfer_queue(vhci, q);
