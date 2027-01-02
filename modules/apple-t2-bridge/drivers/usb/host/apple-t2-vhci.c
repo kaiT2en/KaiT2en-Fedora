@@ -223,7 +223,6 @@ static int bce_vhci_start_controller(struct bce_vhci *vhci)
 {
 	int status;
 	u16 port_mask = 0;
-	bce_vhci_port_t port_no = 0;
 
 	status = bce_vhci_cmd_controller_enable(&vhci->cq, 1, &port_mask);
 	if (status)
@@ -233,11 +232,8 @@ static int bce_vhci_start_controller(struct bce_vhci *vhci)
 	status = bce_vhci_cmd_controller_start(&vhci->cq);
 	if (status)
 		return status;
-	while (port_mask) {
-		port_no += 1;
-		port_mask >>= 1;
-	}
-	vhci->port_count = port_no;
+	/* port N is bit N, bit 0 is unused */
+	vhci->port_count = fls(port_mask >> 1);
 	return 0;
 }
 
