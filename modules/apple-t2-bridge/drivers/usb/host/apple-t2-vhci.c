@@ -86,6 +86,7 @@ static int bce_vhci_create(struct device *dev, struct bce_vhci *vhci)
 	vhci->hcd->self.no_sg_constraint = 1;
 	*((struct bce_vhci **)vhci->hcd->hcd_priv) = vhci;
 	vhci->hcd->speed = HCD_USB2;
+	vhci->hcd->uses_new_polling = 1;
 
 	status = __bce_vhci_add_hcd(vhci);
 	if (status)
@@ -317,14 +318,16 @@ static int bce_vhci_hub_control(struct usb_hcd *hcd, u16 type_req, u16 wValue,
 
 		status = bce_vhci_cmd_port_status(&vhci->cq, (u8)wIndex, 0,
 						  &port_status);
-		if (status) {
-			if (change_pending)
-				set_bit(wIndex - 1, &vhci->port_change_pending);
-			return status;
-		}
 		if (change_pending &&
-		    (port_status & BCE_VHCI_PORT_STATUS_C_CONNECTION))
+		    (status ||
+		     (port_status & BCE_VHCI_PORT_STATUS_C_CONNECTION))) {
+			/* the port change isn't cleared yet, poll again */
 			set_bit(wIndex - 1, &vhci->port_change_pending);
+			mod_timer(&hcd->rh_timer,
+				  jiffies + msecs_to_jiffies(250));
+		}
+		if (status)
+			return status;
 
 		/*
 		 * bridgeOS does not re-arm a preserved device's bulk OUT read credits
