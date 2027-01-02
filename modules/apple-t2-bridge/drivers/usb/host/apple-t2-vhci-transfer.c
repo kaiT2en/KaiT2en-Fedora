@@ -951,6 +951,10 @@ static int bce_vhci_urb_continue_in(struct bce_vhci_urb *urb)
 	unsigned long timeout = 0;
 	int status;
 
+	/* the flush could miss it, bce_vhci_urb_resume() submits the rest */
+	if (!urb->q->active)
+		return 0;
+
 	if (apple_bce_sq_reserve(urb->q->sq_in, &timeout))
 		return -EPIPE;
 
@@ -983,6 +987,12 @@ static int bce_vhci_urb_data_transfer_in(struct bce_vhci_urb *urb)
 	u32 request_length;
 	int reservation1, reservation2 = -EFAULT;
 	int status;
+
+	/* the flush could miss it, bce_vhci_urb_resume() submits it later */
+	if (!urb->q->active) {
+		urb->state = BCE_VHCI_URB_WAITING_FOR_COMPLETION;
+		return 0;
+	}
 
 	reservation1 = apple_bce_sq_reserve(mq->sq, NULL);
 	if (!reservation1)
