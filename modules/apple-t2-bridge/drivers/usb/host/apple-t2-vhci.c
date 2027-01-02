@@ -972,35 +972,28 @@ static void bce_vhci_handle_firmware_events_w(struct work_struct *ws)
 	int result;
 	struct bce_vhci *vhci = container_of(ws, struct bce_vhci, w_fw_events);
 	struct apple_bce_sq *sq = vhci->ev_commands.sq;
-	struct apple_bce_completion *cq;
-	struct bce_vhci_message *msg, *msg2 = NULL;
+	struct apple_bce_completion *cq, *next = NULL;
+	struct bce_vhci_message *msg, *msg2;
 
 	while (true) {
-		if (msg2) {
-			msg = msg2;
-			msg2 = NULL;
-		} else {
-			cq = apple_bce_sq_next_completion(sq);
-			if (!cq)
-				break;
-			if (cq->status == APPLE_BCE_STATUS_ABORTED) {
-				apple_bce_sq_complete(sq);
-				continue;
-			}
-			msg = &vhci->ev_commands.data[apple_bce_sq_head(sq)];
+		cq = next ?: apple_bce_sq_next_completion(sq);
+		next = NULL;
+		if (!cq)
+			break;
+		if (cq->status == APPLE_BCE_STATUS_ABORTED) {
+			apple_bce_sq_complete(sq);
+			continue;
 		}
+		msg = &vhci->ev_commands.data[apple_bce_sq_head(sq)];
 
 		pr_debug("Got fw event: %x s=%x p1=%x p2=%llx\n", msg->cmd,
 			 msg->status, msg->param1, msg->param2);
-		cq = apple_bce_sq_next_completion(sq);
-		if (cq) {
+		next = apple_bce_sq_next_completion(sq);
+		if (next) {
 			msg2 = &vhci->ev_commands
 					.data[(apple_bce_sq_head(sq) + 1) %
 					      apple_bce_sq_size(sq)];
-			pr_debug("Got second fw event: %x s=%x p1=%x p2=%llx\n",
-				 msg->cmd, msg->status, msg->param1,
-				 msg->param2);
-			if (cq->status != APPLE_BCE_STATUS_ABORTED &&
+			if (next->status != APPLE_BCE_STATUS_ABORTED &&
 			    msg2->cmd == (msg->cmd | 0x4000) &&
 			    msg2->param1 == msg->param1) {
 				/* Take two elements */
@@ -1010,12 +1003,10 @@ static void bce_vhci_handle_firmware_events_w(struct work_struct *ws)
 
 				apple_bce_sq_complete(sq);
 				apple_bce_sq_complete(sq);
-				msg2 = NULL;
+				next = NULL;
 				cnt += 2;
 				continue;
 			}
-
-			pr_warn("Handle fw event - unexpected cancellation\n");
 		}
 
 		result = bce_vhci_handle_firmware_event(vhci, msg);
