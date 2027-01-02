@@ -30,7 +30,6 @@ struct bce_vhci {
 	struct bce_vhci_message_queue msg_isochronous;
 	struct bce_vhci_message_queue msg_interrupt;
 	struct bce_vhci_message_queue msg_asynchronous;
-	spinlock_t msg_asynchronous_lock; /* keeps request and buffer in order */
 	struct bce_vhci_command_queue cq;
 	struct apple_bce_cq *ev_cq;
 	struct bce_vhci_event_queue ev_commands;
