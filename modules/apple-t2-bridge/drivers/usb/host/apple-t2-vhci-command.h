@@ -150,13 +150,13 @@ static inline int bce_vhci_cmd_port_suspend(struct bce_vhci_command_queue *q,
 }
 
 static inline int bce_vhci_cmd_port_reset(struct bce_vhci_command_queue *q,
-					  bce_vhci_port_t port, u32 timeout)
+					  bce_vhci_port_t port)
 {
 	struct bce_vhci_message cmd, res;
 
 	cmd.cmd = BCE_VHCI_CMD_PORT_RESET;
 	cmd.param1 = port;
-	cmd.param2 = timeout;
+	cmd.param2 = 0;
 	return bce_vhci_command_queue_execute(q, &cmd, &res,
 					      BCE_VHCI_CMD_TIMEOUT_SHORT);
 }

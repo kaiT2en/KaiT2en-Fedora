@@ -257,7 +257,7 @@ static int bce_vhci_hub_status_data(struct usb_hcd *hcd, char *buf)
 	return vhci->port_count >= 8 ? 2 : 1;
 }
 
-static int bce_vhci_reset_device(struct bce_vhci *vhci, int index, u16 timeout);
+static int bce_vhci_reset_device(struct bce_vhci *vhci, int index);
 static void bce_vhci_teardown_device(struct bce_vhci *vhci, int port);
 static int bce_vhci_add_endpoint(struct usb_hcd *hcd, struct usb_device *udev,
 				 struct usb_host_endpoint *endp);
@@ -375,7 +375,7 @@ static int bce_vhci_hub_control(struct usb_hcd *hcd, u16 type_req, u16 wValue,
 		if (wValue == USB_PORT_FEAT_RESET) {
 			pr_debug("hub SetPortFeature RESET port=%u\n", wIndex);
 			clear_bit(wIndex - 1, &vhci->stateful_reset_ports);
-			return bce_vhci_reset_device(vhci, wIndex, wValue);
+			return bce_vhci_reset_device(vhci, wIndex);
 		}
 		if (wValue == USB_PORT_FEAT_SUSPEND) {
 			/* trace the usbcore hub state machine against the T2 port commands */
@@ -509,14 +509,14 @@ static void bce_vhci_free_device(struct usb_hcd *hcd, struct usb_device *udev)
 		clear_bit(udev->portnum - 1, &vhci->stateful_reset_ports);
 }
 
-static int bce_vhci_reset_device(struct bce_vhci *vhci, int index, u16 timeout)
+static int bce_vhci_reset_device(struct bce_vhci *vhci, int index)
 {
 	pr_debug("reset_device port=%d\n", index);
 
 	/* usbcore creates the device and its endpoints again after the reset */
 	if (vhci->port_to_device[index])
 		bce_vhci_teardown_device(vhci, index);
-	return bce_vhci_cmd_port_reset(&vhci->cq, (u8)index, timeout);
+	return bce_vhci_cmd_port_reset(&vhci->cq, (u8)index);
 }
 
 static int bce_vhci_check_bandwidth(struct usb_hcd *hcd,
