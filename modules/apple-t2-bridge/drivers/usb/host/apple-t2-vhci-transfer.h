@@ -44,7 +44,6 @@ struct bce_vhci_transfer_queue {
 	struct list_head giveback_urb_list;
 	wait_queue_head_t sq_out_wait_queue;
 	atomic_t sq_out_pending;
-	struct list_head cancel_urb_list;
 
 	struct work_struct w_reset;
 	struct work_struct w_cancel;
@@ -57,8 +56,7 @@ enum bce_vhci_urb_state {
 	BCE_VHCI_URB_DATA_TRANSFER_COMPLETE,
 	BCE_VHCI_URB_CONTROL_WAITING_FOR_SETUP_REQUEST,
 	BCE_VHCI_URB_CONTROL_WAITING_FOR_SETUP_COMPLETION,
-	BCE_VHCI_URB_CONTROL_COMPLETE,
-	BCE_VHCI_URB_CANCELLED
+	BCE_VHCI_URB_CONTROL_COMPLETE
 };
 
 struct bce_vhci_urb {
@@ -72,9 +70,6 @@ struct bce_vhci_urb {
 	u32 request_end;
 	u32 submitted_length;
 	struct apple_bce_sglist *sg_list;
-	struct list_head cancel_list;
-	int cancel_status;
-	bool cancel_was_active;
 };
 
 int bce_vhci_create_transfer_queue(struct bce_vhci *vhci,
