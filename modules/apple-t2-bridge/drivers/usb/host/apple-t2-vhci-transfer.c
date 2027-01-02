@@ -1366,6 +1366,10 @@ static int bce_vhci_urb_update(struct bce_vhci_urb *urb,
 static int bce_vhci_urb_transfer_completion(struct bce_vhci_urb *urb,
 					    struct apple_bce_completion *c)
 {
+	/* late completion, the cancel work gives the URB back */
+	if (urb->state == BCE_VHCI_URB_CANCELLED)
+		return 0;
+
 	if (urb->is_control)
 		return bce_vhci_urb_control_transfer_completion(urb, c);
 	else
