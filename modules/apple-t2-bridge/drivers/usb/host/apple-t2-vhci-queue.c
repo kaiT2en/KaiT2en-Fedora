@@ -274,7 +274,7 @@ static int __bce_vhci_command_queue_execute(struct bce_vhci_command_queue *cq,
 
 	if (!wait_for_completion_timeout(&c->completion, timeout)) {
 		/* Ask bridgeOS to cancel the command before reporting timeout. */
-		pr_debug("command timed out req=%x\n", req->cmd);
+		pr_warn("command timed out req=%x\n", req->cmd);
 		status = apple_bce_sq_reserve(cq->mq->sq, &timeout);
 		if (status)
 			return status;
